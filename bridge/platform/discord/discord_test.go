@@ -1,0 +1,2037 @@
+package discord
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core/model"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// ── Thread tests (upstream) ──────────────────────────────────
+
+type fakeThreadOps struct {
+	resolveChannel        func(channelID string) (*discordgo.Channel, error)
+	startThread           func(channelID, messageID, name string, archiveDuration int) (*discordgo.Channel, error)
+	startStandaloneThread func(channelID, name string, typ discordgo.ChannelType, archiveDuration int) (*discordgo.Channel, error)
+	joinThread            func(threadID string) error
+}
+
+func newTestDiscordSession(t *testing.T, server *httptest.Server) *discordgo.Session {
+	t.Helper()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	oldEndpointWebhooks := discordgo.EndpointWebhooks
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	discordgo.EndpointWebhooks = discordgo.EndpointAPI + "webhooks/"
+	t.Cleanup(func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+		discordgo.EndpointWebhooks = oldEndpointWebhooks
+	})
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+	return s
+}
+
+func (f fakeThreadOps) ResolveChannel(channelID string) (*discordgo.Channel, error) {
+	if f.resolveChannel == nil {
+		return nil, nil
+	}
+	return f.resolveChannel(channelID)
+}
+
+func (f fakeThreadOps) StartThread(channelID, messageID, name string, archiveDuration int) (*discordgo.Channel, error) {
+	if f.startThread == nil {
+		return nil, nil
+	}
+	return f.startThread(channelID, messageID, name, archiveDuration)
+}
+
+func (f fakeThreadOps) StartStandaloneThread(channelID, name string, typ discordgo.ChannelType, archiveDuration int) (*discordgo.Channel, error) {
+	if f.startStandaloneThread == nil {
+		return nil, nil
+	}
+	return f.startStandaloneThread(channelID, name, typ, archiveDuration)
+}
+
+func (f fakeThreadOps) JoinThread(threadID string) error {
+	if f.joinThread == nil {
+		return nil
+	}
+	return f.joinThread(threadID)
+}
+
+func TestResolveThreadReplyContext_UsesExistingThreadChannel(t *testing.T) {
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildPublicThread}, nil
+		},
+	}
+
+	joinedThread := ""
+	ops.joinThread = func(threadID string) error {
+		joinedThread = threadID
+		return nil
+	}
+
+	// Override resolveChannel to return a thread with a populated ParentID,
+	// so the helper can surface the parent channel for workspace binding.
+	ops.resolveChannel = func(channelID string) (*discordgo.Channel, error) {
+		return &discordgo.Channel{
+			ID:       channelID,
+			Type:     discordgo.ChannelTypeGuildPublicThread,
+			ParentID: "channel-parent",
+		}, nil
+	}
+
+	msg := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:        "m1",
+			ChannelID: "thread-1",
+			GuildID:   "guild-1",
+			Author:    &discordgo.User{ID: "u1", Username: "jun"},
+		},
+	}
+
+	p := &Platform{botID: "bot-1", threadOps: ops}
+	sessionKey, rc, parentChannelID, err := p.resolveThreadReplyContext(msg)
+	if err != nil {
+		t.Fatalf("resolveThreadReplyContext() error = %v", err)
+	}
+	if sessionKey != "discord:thread-1" {
+		t.Fatalf("sessionKey = %q, want discord:thread-1", sessionKey)
+	}
+	if rc.channelID != "thread-1" || rc.threadID != "thread-1" {
+		t.Fatalf("replyContext = %#v, want thread channel routing", rc)
+	}
+	if parentChannelID != "channel-parent" {
+		t.Fatalf("parentChannelID = %q, want channel-parent", parentChannelID)
+	}
+	if joinedThread != "thread-1" {
+		t.Fatalf("joinedThread = %q, want thread-1", joinedThread)
+	}
+}
+
+func TestResolveThreadReplyContext_FallsBackToMessageChannelWhenParentMissing(t *testing.T) {
+	// Defensive path: if discordgo (or a future API change) ever leaves
+	// ParentID empty on a thread channel, the helper must still return
+	// *some* parent channel ID — best fallback is the thread ID itself,
+	// matching m.ChannelID. Auto-bind will then key off the thread name,
+	// which is no worse than the pre-fix behavior.
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildPublicThread}, nil
+		},
+		joinThread: func(string) error { return nil },
+	}
+	msg := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:        "m1",
+			ChannelID: "thread-orphan",
+			GuildID:   "guild-1",
+			Author:    &discordgo.User{ID: "u1"},
+		},
+	}
+	p := &Platform{botID: "bot-1", threadOps: ops}
+	_, _, parentChannelID, err := p.resolveThreadReplyContext(msg)
+	if err != nil {
+		t.Fatalf("resolveThreadReplyContext() error = %v", err)
+	}
+	if parentChannelID != "thread-orphan" {
+		t.Fatalf("parentChannelID = %q, want thread-orphan (fallback)", parentChannelID)
+	}
+}
+
+func TestResolveThreadReplyContext_CreatesThreadForGuildMessage(t *testing.T) {
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildText}, nil
+		},
+	}
+
+	var (
+		startChannelID string
+		startMessageID string
+		startName      string
+		joinedThread   string
+	)
+	ops.startThread = func(channelID, messageID, name string, archiveDuration int) (*discordgo.Channel, error) {
+		startChannelID = channelID
+		startMessageID = messageID
+		startName = name
+		if archiveDuration != 1440 {
+			t.Fatalf("archiveDuration = %d, want 1440", archiveDuration)
+		}
+		return &discordgo.Channel{ID: "thread-99", Type: discordgo.ChannelTypeGuildPublicThread}, nil
+	}
+	ops.joinThread = func(threadID string) error {
+		joinedThread = threadID
+		return nil
+	}
+
+	msg := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:        "msg-42",
+			ChannelID: "channel-1",
+			GuildID:   "guild-1",
+			Content:   "<@bot-1> investigate build failure",
+			Author:    &discordgo.User{ID: "u1", Username: "jun"},
+		},
+	}
+
+	p := &Platform{botID: "bot-1", threadOps: ops}
+	sessionKey, rc, parentChannelID, err := p.resolveThreadReplyContext(msg)
+	if err != nil {
+		t.Fatalf("resolveThreadReplyContext() error = %v", err)
+	}
+	if sessionKey != "discord:thread-99" {
+		t.Fatalf("sessionKey = %q, want discord:thread-99", sessionKey)
+	}
+	if rc.channelID != "thread-99" || rc.threadID != "thread-99" {
+		t.Fatalf("replyContext = %#v, want thread channel routing", rc)
+	}
+	if parentChannelID != "channel-1" {
+		t.Fatalf("parentChannelID = %q, want channel-1", parentChannelID)
+	}
+	if startChannelID != "channel-1" || startMessageID != "msg-42" {
+		t.Fatalf("thread start args = (%q, %q), want (channel-1, msg-42)", startChannelID, startMessageID)
+	}
+	if startName != "investigate build failure" {
+		t.Fatalf("thread name = %q, want sanitized content", startName)
+	}
+	if joinedThread != "thread-99" {
+		t.Fatalf("joinedThread = %q, want thread-99", joinedThread)
+	}
+}
+
+func TestSessionKeyForChannel_UsesThreadKeyWhenChannelIsThread(t *testing.T) {
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildPrivateThread}, nil
+		},
+	}
+
+	p := &Platform{threadIsolation: true, threadOps: ops}
+	if got, _ := p.interactionKeys("thread-7", "user-1"); got != "discord:thread-7" {
+		t.Fatalf("interaction key = %q, want discord:thread-7", got)
+	}
+}
+
+func TestResolveParentChannelID(t *testing.T) {
+	cases := []struct {
+		name      string
+		channelID string
+		channel   *discordgo.Channel
+		resolve   func(string) (*discordgo.Channel, error)
+		want      string
+	}{
+		{
+			name:      "thread-with-parent",
+			channelID: "thread-1",
+			channel:   &discordgo.Channel{ID: "thread-1", Type: discordgo.ChannelTypeGuildPublicThread, ParentID: "channel-parent"},
+			want:      "channel-parent",
+		},
+		{
+			name:      "regular-channel-passes-through",
+			channelID: "channel-1",
+			channel:   &discordgo.Channel{ID: "channel-1", Type: discordgo.ChannelTypeGuildText},
+			want:      "channel-1",
+		},
+		{
+			name:      "thread-without-parent-falls-back",
+			channelID: "thread-orphan",
+			channel:   &discordgo.Channel{ID: "thread-orphan", Type: discordgo.ChannelTypeGuildPublicThread},
+			want:      "thread-orphan",
+		},
+		{
+			name:      "resolve-error-falls-back",
+			channelID: "channel-x",
+			resolve:   func(string) (*discordgo.Channel, error) { return nil, fmt.Errorf("not found") },
+			want:      "channel-x",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ops := fakeThreadOps{}
+			if tc.resolve != nil {
+				ops.resolveChannel = tc.resolve
+			} else {
+				ch := tc.channel
+				ops.resolveChannel = func(string) (*discordgo.Channel, error) { return ch, nil }
+			}
+			p := &Platform{threadIsolation: true, threadOps: ops}
+			if _, got := p.interactionKeys(tc.channelID, "user"); got != tc.want {
+				t.Errorf("interaction parent(%q) = %q, want %q", tc.channelID, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconstructReplyCtx_ThreadSessionKey(t *testing.T) {
+	p := &Platform{}
+
+	rctx, err := p.ReconstructReplyCtx("discord:thread-7")
+	if err != nil {
+		t.Fatalf("ReconstructReplyCtx() error = %v", err)
+	}
+	rc := rctx.(replyContext)
+	if rc.channelID != "thread-7" || rc.threadID != "thread-7" {
+		t.Fatalf("replyContext = %#v, want thread reply context", rc)
+	}
+}
+
+func TestResolveCronReplyTarget_CreatesStandaloneThread(t *testing.T) {
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildText}, nil
+		},
+	}
+
+	var (
+		startChannelID string
+		startName      string
+		startType      discordgo.ChannelType
+		joinedThread   string
+	)
+	ops.startStandaloneThread = func(channelID, name string, typ discordgo.ChannelType, archiveDuration int) (*discordgo.Channel, error) {
+		startChannelID = channelID
+		startName = name
+		startType = typ
+		if archiveDuration != 1440 {
+			t.Fatalf("archiveDuration = %d, want 1440", archiveDuration)
+		}
+		return &discordgo.Channel{ID: "thread-fresh", Type: discordgo.ChannelTypeGuildPublicThread}, nil
+	}
+	ops.joinThread = func(threadID string) error {
+		joinedThread = threadID
+		return nil
+	}
+
+	p := &Platform{threadIsolation: true, threadOps: ops}
+	sessionKey, rc, err := p.resolveCronReplyTarget("discord:channel-1:user-1", "Daily sync")
+	if err != nil {
+		t.Fatalf("resolveCronReplyTarget() error = %v", err)
+	}
+	if sessionKey != "discord:thread-fresh" {
+		t.Fatalf("sessionKey = %q, want discord:thread-fresh", sessionKey)
+	}
+	if rc.channelID != "thread-fresh" || rc.threadID != "thread-fresh" {
+		t.Fatalf("replyContext = %#v, want fresh thread routing", rc)
+	}
+	if startChannelID != "channel-1" {
+		t.Fatalf("startChannelID = %q, want channel-1", startChannelID)
+	}
+	if startName != "Daily sync" {
+		t.Fatalf("thread name = %q, want Daily sync", startName)
+	}
+	if startType != discordgo.ChannelTypeGuildPublicThread {
+		t.Fatalf("thread type = %v, want public thread", startType)
+	}
+	if joinedThread != "thread-fresh" {
+		t.Fatalf("joinedThread = %q, want thread-fresh", joinedThread)
+	}
+	p.threadSessionPerUser = true
+	for source, want := range map[string]string{
+		"discord:channel-1:user-1": "discord:thread-fresh:user-1",
+		"discord:channel-1":        "discord:thread-fresh",
+	} {
+		key, ctx, err := p.ResolveCronReplyTarget(source, "Daily sync")
+		if err != nil || key != want || ctx.(replyContext).targetChannelID() != "thread-fresh" {
+			t.Errorf("scheduled thread for %s = %s, %+v, %v", source, key, ctx, err)
+		}
+	}
+}
+
+func TestResolveCronReplyTarget_ReusesExistingThreadKey(t *testing.T) {
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			switch channelID {
+			case "thread-1":
+				return &discordgo.Channel{ID: "thread-1", Type: discordgo.ChannelTypeGuildPublicThread, ParentID: "channel-1"}, nil
+			case "channel-1":
+				return &discordgo.Channel{ID: "channel-1", Type: discordgo.ChannelTypeGuildText}, nil
+			default:
+				t.Fatalf("unexpected channel lookup %q", channelID)
+				return nil, nil
+			}
+		},
+	}
+
+	startChannelID := ""
+	ops.startStandaloneThread = func(channelID, name string, typ discordgo.ChannelType, archiveDuration int) (*discordgo.Channel, error) {
+		startChannelID = channelID
+		return &discordgo.Channel{ID: "thread-fresh-2", Type: discordgo.ChannelTypeGuildPublicThread}, nil
+	}
+
+	p := &Platform{threadIsolation: true, threadOps: ops}
+	sessionKey, rc, err := p.resolveCronReplyTarget("discord:thread-1", "cron")
+	if err != nil {
+		t.Fatalf("resolveCronReplyTarget() error = %v", err)
+	}
+	if sessionKey != "discord:thread-fresh-2" {
+		t.Fatalf("sessionKey = %q, want discord:thread-fresh-2", sessionKey)
+	}
+	if rc.threadID != "thread-fresh-2" {
+		t.Fatalf("replyContext = %#v, want thread-fresh-2", rc)
+	}
+	if startChannelID != "channel-1" {
+		t.Fatalf("startChannelID = %q, want channel-1", startChannelID)
+	}
+}
+
+func TestSendWithButtons_UsesFollowupComponents(t *testing.T) {
+	requests := make([]string, 0, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		switch {
+		case strings.Contains(r.URL.Path, "/messages/@original"):
+			if payload["content"] != "choose mode" {
+				t.Fatalf("original content = %#v, want choose mode", payload["content"])
+			}
+		case strings.Contains(r.URL.Path, "/webhooks/app-1/token-1"):
+			if c, _ := payload["content"].(string); c != "" {
+				t.Fatalf("followup content = %#v, want empty (text already sent in the original response, #2232)", payload["content"])
+			}
+			components, ok := payload["components"].([]any)
+			if !ok || len(components) != 1 {
+				t.Fatalf("components = %#v, want one row", payload["components"])
+			}
+			row := components[0].(map[string]any)
+			rowComponents := row["components"].([]any)
+			if rowComponents[0].(map[string]any)["custom_id"] != "cmd:/mode default" {
+				t.Fatalf("button0 = %#v, want cmd:/mode default", rowComponents[0])
+			}
+			if rowComponents[1].(map[string]any)["custom_id"] != "cmd:/mode yolo" {
+				t.Fatalf("button1 = %#v, want cmd:/mode yolo", rowComponents[1])
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	oldEndpointWebhooks := discordgo.EndpointWebhooks
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	discordgo.EndpointWebhooks = discordgo.EndpointAPI + "webhooks/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+		discordgo.EndpointWebhooks = oldEndpointWebhooks
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	rc := &interactionReplyCtx{interaction: &discordgo.Interaction{AppID: "app-1", Token: "token-1"}}
+	err = p.SendWithButtons(context.Background(), rc, "choose mode", [][]core.ButtonOption{{
+		{Text: "Default", Data: "cmd:/mode default"},
+		{Text: "YOLO", Data: "cmd:/mode yolo"},
+	}})
+	if err != nil {
+		t.Fatalf("SendWithButtons() error = %v", err)
+	}
+	if len(requests) != 2 {
+		t.Fatalf("requests = %v, want 2", requests)
+	}
+}
+
+func TestSendWithButtons_PreservesMultipleRows(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if strings.Contains(r.URL.Path, "/messages/@original") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
+			return
+		}
+		components, ok := payload["components"].([]any)
+		if !ok || len(components) != 2 {
+			t.Fatalf("components = %#v, want two rows", payload["components"])
+		}
+		first := components[0].(map[string]any)["components"].([]any)
+		second := components[1].(map[string]any)["components"].([]any)
+		if first[0].(map[string]any)["custom_id"] != "cmd:/reasoning 1" || first[1].(map[string]any)["custom_id"] != "cmd:/reasoning 2" {
+			t.Fatalf("first row = %#v, want cmd:/reasoning 1 and 2", first)
+		}
+		if second[0].(map[string]any)["custom_id"] != "cmd:/reasoning 3" {
+			t.Fatalf("second row = %#v, want cmd:/reasoning 3", second)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-2","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	oldEndpointWebhooks := discordgo.EndpointWebhooks
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	discordgo.EndpointWebhooks = discordgo.EndpointAPI + "webhooks/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+		discordgo.EndpointWebhooks = oldEndpointWebhooks
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	rc := &interactionReplyCtx{interaction: &discordgo.Interaction{AppID: "app-1", Token: "token-1"}}
+	err = p.SendWithButtons(context.Background(), rc, "choose reasoning", [][]core.ButtonOption{
+		{{Text: "low", Data: "cmd:/reasoning 1"}, {Text: "medium", Data: "cmd:/reasoning 2"}},
+		{{Text: "high", Data: "cmd:/reasoning 3"}},
+	})
+	if err != nil {
+		t.Fatalf("SendWithButtons() error = %v", err)
+	}
+}
+
+func TestSendWithButtons_UsesChannelComponents(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/channels/ch-1/messages") {
+			t.Fatalf("request path = %q, want channel message", r.URL.Path)
+		}
+		var payload map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		if payload["content"] != "approve tool?" {
+			t.Fatalf("content = %#v, want approve tool?", payload["content"])
+		}
+		components, ok := payload["components"].([]any)
+		if !ok || len(components) != 1 {
+			t.Fatalf("components = %#v, want one row", payload["components"])
+		}
+		row := components[0].(map[string]any)["components"].([]any)
+		if row[0].(map[string]any)["custom_id"] != "perm:allow" {
+			t.Fatalf("button = %#v, want perm:allow", row[0])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	p := &Platform{session: newTestDiscordSession(t, server)}
+	err := p.SendWithButtons(context.Background(), replyContext{channelID: "ch-1"}, "approve tool?", [][]core.ButtonOption{{
+		{Text: "Allow", Data: "perm:allow"},
+		{Text: "Deny", Data: "perm:deny"},
+	}})
+	if err != nil {
+		t.Fatalf("SendWithButtons() error = %v", err)
+	}
+}
+
+func TestHandleComponentInteraction_DispatchesPermissionResponse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{}`)
+	}))
+	defer server.Close()
+
+	var got *core.Message
+	p := &Platform{
+		session: newTestDiscordSession(t, server),
+		handler: func(_ core.Platform, msg *core.Message) {
+			got = msg
+		},
+	}
+	interaction := &discordgo.InteractionCreate{Interaction: &discordgo.Interaction{
+		ID:        "interaction-1",
+		Token:     "token-1",
+		Type:      discordgo.InteractionMessageComponent,
+		ChannelID: "channel-1",
+		Message:   &discordgo.Message{ID: "message-1", Content: "approve tool?"},
+		Data:      discordgo.MessageComponentInteractionData{CustomID: "perm:allow"},
+	}}
+
+	p.handleComponentInteraction(p.session, interaction, "user-1", "user")
+
+	if got == nil {
+		t.Fatal("permission button did not dispatch a message")
+	}
+	if got.Content != "allow" || !got.IsPermissionResponse {
+		t.Fatalf("message = %#v, want allow permission response", got)
+	}
+	if got.SessionKey != "discord:channel-1:user-1" {
+		t.Fatalf("SessionKey = %q", got.SessionKey)
+	}
+}
+
+func TestDiscordComponentCommandRejectsUnknownPermissionAction(t *testing.T) {
+	if command, isPermission, ok := discordComponentCommand("perm:allow_all"); !ok || !isPermission || command != "allow all" {
+		t.Fatalf("allow-all component = (%q, %v, %v), want (allow all, true, true)", command, isPermission, ok)
+	}
+	if _, _, ok := discordComponentCommand("perm:maybe"); ok {
+		t.Fatal("discordComponentCommand accepted unknown permission action")
+	}
+}
+
+func TestSendFile_SendsChannelAttachment(t *testing.T) {
+	var contentType string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		contentType = r.Header.Get("Content-Type")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-file","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	err = p.SendFile(context.Background(), replyContext{channelID: "ch-1"}, core.FileAttachment{
+		FileName: "report.pdf",
+		MimeType: "application/pdf",
+		Data:     []byte("pdf-data"),
+	})
+	if err != nil {
+		t.Fatalf("SendFile() error = %v", err)
+	}
+	if !strings.Contains(contentType, "multipart/form-data") {
+		t.Fatalf("content type = %q, want multipart/form-data", contentType)
+	}
+}
+
+// #2200: Discord strips non-ASCII characters from uploaded attachment filenames (turning Chinese
+// names into "--A--Discord.mp4"). SendFile must sanitize non-ASCII names to ASCII letters/digits.
+func TestSendFile_SanitizesChineseFilenameToASCII(t *testing.T) {
+	var uploadedName string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mr, err := r.MultipartReader()
+		if err == nil {
+			for {
+				part, err := mr.NextPart()
+				if err != nil {
+					break
+				}
+				if fn := part.FileName(); fn != "" {
+					uploadedName = fn
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-file","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	err = p.SendFile(context.Background(), replyContext{channelID: "ch-1"}, core.FileAttachment{
+		FileName: "词舟破晦-李清照三韵-A版纯古琴-低清-Discord.mp4",
+		MimeType: "video/mp4",
+		Data:     []byte("video-data"),
+	})
+	if err != nil {
+		t.Fatalf("SendFile() error = %v", err)
+	}
+	if uploadedName == "" || !strings.HasSuffix(uploadedName, ".mp4") {
+		t.Fatalf("uploaded filename = %q, want non-empty .mp4", uploadedName)
+	}
+	for _, r := range uploadedName {
+		if r > 127 || !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			t.Fatalf("uploaded filename %q contains non-ASCII or unsafe char %q", uploadedName, r)
+		}
+	}
+	if strings.HasPrefix(uploadedName, "-") || strings.HasPrefix(uploadedName, "_") {
+		t.Fatalf("uploaded filename %q should start with ASCII letter or digit", uploadedName)
+	}
+}
+
+func TestSendFile_UsesInteractionEndpoints(t *testing.T) {
+	requests := make([]string, 0, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests = append(requests, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-file","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	oldEndpointWebhooks := discordgo.EndpointWebhooks
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	discordgo.EndpointWebhooks = discordgo.EndpointAPI + "webhooks/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+		discordgo.EndpointWebhooks = oldEndpointWebhooks
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	rc := &interactionReplyCtx{interaction: &discordgo.Interaction{AppID: "app-1", Token: "token-1"}}
+	err = p.SendFile(context.Background(), rc, core.FileAttachment{
+		FileName: "report.pdf",
+		MimeType: "application/pdf",
+		Data:     []byte("pdf-data"),
+	})
+	if err != nil {
+		t.Fatalf("SendFile() error = %v", err)
+	}
+	if len(requests) != 1 || !strings.Contains(requests[0], "/messages/@original") {
+		t.Fatalf("requests = %v, want one original interaction edit", requests)
+	}
+}
+
+func TestNew_ProgressStyleSupportsCompactAndCard(t *testing.T) {
+	tests := []struct {
+		style       string
+		wantPayload bool
+	}{
+		{style: "compact", wantPayload: false},
+		{style: "card", wantPayload: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.style, func(t *testing.T) {
+			pAny, err := New(map[string]any{
+				"token":          "discord-token",
+				"progress_style": tt.style,
+			})
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+
+			sp, ok := pAny.(core.ProgressStyleProvider)
+			if !ok {
+				t.Fatalf("platform type %T does not implement ProgressStyleProvider", pAny)
+			}
+			if got := sp.ProgressStyle(); got != tt.style {
+				t.Fatalf("ProgressStyle() = %q, want %q", got, tt.style)
+			}
+
+			payloadCap, ok := pAny.(core.ProgressCardPayloadSupport)
+			if !ok {
+				t.Fatalf("platform type %T does not implement ProgressCardPayloadSupport", pAny)
+			}
+			if got := payloadCap.SupportsProgressCardPayload(); got != tt.wantPayload {
+				t.Fatalf("SupportsProgressCardPayload() = %v, want %v", got, tt.wantPayload)
+			}
+		})
+	}
+}
+
+func TestNew_ProgressStyleRejectsInvalidValue(t *testing.T) {
+	_, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "invalid-style",
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid progress_style")
+	}
+	if !strings.Contains(err.Error(), "invalid progress_style") {
+		t.Fatalf("error = %q, want invalid progress_style", err.Error())
+	}
+}
+
+func TestNew_LegacyProgressStyleDoesNotEnableProgressInterfaces(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "legacy",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if _, ok := pAny.(core.ProgressStyleProvider); ok {
+		t.Fatalf("legacy discord platform should not implement ProgressStyleProvider, got %T", pAny)
+	}
+	if _, ok := pAny.(core.ProgressCardPayloadSupport); ok {
+		t.Fatalf("legacy discord platform should not implement ProgressCardPayloadSupport, got %T", pAny)
+	}
+}
+
+// TestNew_DefaultProgressStyleIsCard verifies that omitting progress_style
+// gives the progress card (structured payload), so a bot installed with the
+// default config shows one without extra settings.
+func TestNew_DefaultProgressStyleIsCard(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token": "discord-token",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	sp, ok := pAny.(core.ProgressStyleProvider)
+	if !ok {
+		t.Fatalf("default discord platform should implement ProgressStyleProvider, got %T", pAny)
+	}
+	if got := sp.ProgressStyle(); got != "card" {
+		t.Fatalf("default ProgressStyle() = %q, want %q", got, "card")
+	}
+	cp, ok := pAny.(core.ProgressCardPayloadSupport)
+	if !ok || !cp.SupportsProgressCardPayload() {
+		t.Fatalf("default discord platform should send the card payload")
+	}
+}
+
+func TestDispatchMessage_UsesWrappedProgressPlatformForHandler(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "card",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	pp, ok := pAny.(*progressPlatform)
+	if !ok {
+		t.Fatalf("platform type = %T, want *progressPlatform", pAny)
+	}
+
+	var got core.Platform
+	pp.Platform.handler = func(p core.Platform, msg *core.Message) {
+		got = p
+	}
+
+	pp.Platform.dispatchMessage(&core.Message{SessionKey: "discord:ch-1"})
+
+	if got == nil {
+		t.Fatal("handler platform = nil, want wrapped platform")
+	}
+	if got != pp {
+		t.Fatalf("handler platform = %T, want wrapped %T", got, pp)
+	}
+	sp, ok := got.(core.ProgressStyleProvider)
+	if !ok {
+		t.Fatalf("handler platform type %T does not implement ProgressStyleProvider", got)
+	}
+	if gotStyle := sp.ProgressStyle(); gotStyle != "card" {
+		t.Fatalf("ProgressStyle() = %q, want card", gotStyle)
+	}
+}
+
+func TestDispatchMessage_LegacyPlatformFallsBackToBasePlatform(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "legacy",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	p, ok := pAny.(*Platform)
+	if !ok {
+		t.Fatalf("platform type = %T, want *Platform", pAny)
+	}
+
+	var got core.Platform
+	p.handler = func(platform core.Platform, msg *core.Message) {
+		got = platform
+	}
+
+	p.dispatchMessage(&core.Message{SessionKey: "discord:ch-1"})
+
+	if got != p {
+		t.Fatalf("handler platform = %T, want base %T", got, p)
+	}
+	if _, ok := got.(core.ProgressStyleProvider); ok {
+		t.Fatalf("legacy handler platform should not implement ProgressStyleProvider, got %T", got)
+	}
+}
+
+func TestSendPreviewStart_ProgressPayloadUsesEmbed(t *testing.T) {
+	var (
+		requestPath string
+		rawBody     string
+		payload     map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath = r.URL.Path
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("read request body: %v", err)
+		}
+		rawBody = string(body)
+		if err := json.Unmarshal(body, &payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-preview","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	s := newTestDiscordSession(t, server)
+	p := &Platform{session: s, progressStyle: "card"}
+
+	progress := core.BuildProgressCardPayloadV2([]model.ProgressCardEntry{
+		{Kind: model.ProgressEntryThinking, Text: "planning"},
+		{Kind: model.ProgressEntryToolUse, Tool: "Bash", Text: "pwd"},
+	}, false, "Codex", core.LangEnglish, core.ProgressCardStateRunning)
+	if progress == "" {
+		t.Fatal("BuildProgressCardPayloadV2() returned empty payload")
+	}
+
+	handleAny, err := p.SendPreviewStart(context.Background(), replyContext{channelID: "ch-1"}, progress)
+	if err != nil {
+		t.Fatalf("SendPreviewStart() error = %v", err)
+	}
+	handle, ok := handleAny.(*discordPreviewHandle)
+	if !ok {
+		t.Fatalf("preview handle type = %T, want *discordPreviewHandle", handleAny)
+	}
+	if handle.channelID != "ch-1" || handle.messageID != "msg-preview" {
+		t.Fatalf("preview handle = %#v, want channel/message IDs", handle)
+	}
+	if requestPath != "/api/v"+discordgo.APIVersion+"/channels/ch-1/messages" {
+		t.Fatalf("requestPath = %q, want channel message create path", requestPath)
+	}
+	if strings.Contains(rawBody, core.ProgressCardPayloadPrefix) {
+		t.Fatalf("request body should not leak payload prefix, got %q", rawBody)
+	}
+	embeds, ok := payload["embeds"].([]any)
+	if !ok || len(embeds) != 1 {
+		t.Fatalf("embeds = %#v, want one embed", payload["embeds"])
+	}
+	embed, ok := embeds[0].(map[string]any)
+	if !ok {
+		t.Fatalf("embed = %#v, want object", embeds[0])
+	}
+	if embed["title"] != "Codex · Processing" {
+		t.Fatalf("embed title = %#v, want Codex · Processing", embed["title"])
+	}
+	desc, _ := embed["description"].(string)
+	// A new progress card starts in 简略: tool name and state, no thinking or command.
+	if strings.Contains(desc, "planning") || strings.Contains(desc, "pwd") || !strings.Contains(desc, "🔧 Bash · running") {
+		t.Fatalf("embed description = %q, want brief tool line", desc)
+	}
+	if !strings.Contains(rawBody, "cardview:detail") {
+		t.Fatalf("progress card sent without the 细节/简略 buttons: %s", rawBody)
+	}
+	if _, exists := payload["content"]; exists {
+		t.Fatalf("content = %#v, want omitted for embed preview send", payload["content"])
+	}
+}
+
+func TestSendPreviewStart_CompactStyleUsesPlainText(t *testing.T) {
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-preview","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	pAny, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "compact",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	starter, ok := pAny.(core.PreviewStarter)
+	if !ok {
+		t.Fatalf("platform type %T does not implement PreviewStarter", pAny)
+	}
+
+	pp, ok := pAny.(*progressPlatform)
+	if !ok {
+		t.Fatalf("platform type = %T, want *progressPlatform", pAny)
+	}
+	pp.session = newTestDiscordSession(t, server)
+
+	handleAny, err := starter.SendPreviewStart(context.Background(), replyContext{channelID: "ch-1"}, "compact preview")
+	if err != nil {
+		t.Fatalf("SendPreviewStart() error = %v", err)
+	}
+	if _, ok := handleAny.(*discordPreviewHandle); !ok {
+		t.Fatalf("preview handle type = %T, want *discordPreviewHandle", handleAny)
+	}
+	if got, _ := payload["content"].(string); got != "compact preview" {
+		t.Fatalf("content = %q, want compact preview", got)
+	}
+	if embeds, exists := payload["embeds"]; exists && embeds != nil {
+		t.Fatalf("embeds = %#v, want omitted or null for compact text preview", embeds)
+	}
+}
+
+func TestUpdateMessage_ProgressPayloadUsesEmbed(t *testing.T) {
+	var (
+		requestPath string
+		payload     map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestPath = r.URL.Path
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-preview","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	s := newTestDiscordSession(t, server)
+	p := &Platform{session: s, progressStyle: "card"}
+
+	exitCode := 0
+	progress := core.BuildProgressCardPayloadV2([]model.ProgressCardEntry{
+		{Kind: model.ProgressEntryToolResult, Tool: "Bash", Text: "hi", Status: "completed", ExitCode: &exitCode},
+	}, false, "Codex", core.LangEnglish, core.ProgressCardStateCompleted)
+	if progress == "" {
+		t.Fatal("BuildProgressCardPayloadV2() returned empty payload")
+	}
+
+	p.cardViews.lead("ch-1", "ch-1", "msg-preview")    // a known turn; an unknown one only keeps the channel choice
+	p.cardViews.set("msg-preview", "", cardViewDetail) // the 细节 view keeps the full lines
+	err := p.UpdateMessage(context.Background(), &discordPreviewHandle{channelID: "ch-1", messageID: "msg-preview"}, progress)
+	if err != nil {
+		t.Fatalf("UpdateMessage() error = %v", err)
+	}
+	if requestPath != "/api/v"+discordgo.APIVersion+"/channels/ch-1/messages/msg-preview" {
+		t.Fatalf("requestPath = %q, want channel message edit path", requestPath)
+	}
+	if got, _ := payload["content"].(string); got != "" {
+		t.Fatalf("content = %q, want explicit empty string to clear text content", got)
+	}
+	embeds, ok := payload["embeds"].([]any)
+	if !ok || len(embeds) != 1 {
+		t.Fatalf("embeds = %#v, want one embed", payload["embeds"])
+	}
+	embed, ok := embeds[0].(map[string]any)
+	if !ok {
+		t.Fatalf("embed = %#v, want object", embeds[0])
+	}
+	if embed["title"] != "Codex · Completed" {
+		t.Fatalf("embed title = %#v, want Codex · Completed", embed["title"])
+	}
+	desc, _ := embed["description"].(string)
+	if !strings.Contains(desc, "🧾 Bash — completed · exit 0 · hi") {
+		t.Fatalf("embed description = %q, want completed tool result", desc)
+	}
+	footer, ok := embed["footer"].(map[string]any)
+	if !ok || footer["text"] == nil {
+		t.Fatalf("footer = %#v, want footer text", embed["footer"])
+	}
+	if !strings.Contains(footer["text"].(string), "Full response is in the next message.") {
+		t.Fatalf("footer text = %q, want completion note", footer["text"].(string))
+	}
+}
+
+func TestBuildDiscordProgressEmbed_ShowsTruncatedNotice(t *testing.T) {
+	payload := &core.ProgressCardPayload{
+		Agent:     "Codex",
+		Lang:      string(core.LangEnglish),
+		State:     core.ProgressCardStateRunning,
+		Truncated: true,
+		Items: []model.ProgressCardEntry{
+			{Kind: model.ProgressEntryThinking, Text: "reviewing repository state"},
+		},
+	}
+
+	embed := buildDiscordProgressEmbed(payload)
+	if embed == nil {
+		t.Fatal("buildDiscordProgressEmbed() returned nil")
+	}
+	if !strings.Contains(embed.Description, "Showing latest updates only.") {
+		t.Fatalf("embed description = %q, want truncated notice", embed.Description)
+	}
+	if !strings.Contains(embed.Description, "💭 reviewing repository state") {
+		t.Fatalf("embed description = %q, want progress line", embed.Description)
+	}
+}
+
+func TestUpdateMessage_PlainTextClearsEmbeds(t *testing.T) {
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-preview","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	s := newTestDiscordSession(t, server)
+	p := &Platform{session: s}
+
+	err := p.UpdateMessage(context.Background(), &discordPreviewHandle{channelID: "ch-1", messageID: "msg-preview"}, "plain preview")
+	if err != nil {
+		t.Fatalf("UpdateMessage() error = %v", err)
+	}
+	if got, _ := payload["content"].(string); got != "plain preview" {
+		t.Fatalf("content = %q, want plain preview", got)
+	}
+	embeds, ok := payload["embeds"].([]any)
+	if !ok {
+		t.Fatalf("embeds = %#v, want explicit empty embeds array", payload["embeds"])
+	}
+	if len(embeds) != 0 {
+		t.Fatalf("embeds = %#v, want empty embeds array", embeds)
+	}
+}
+
+func TestSendChannelReply_WithoutMessageIDFallsBackToChannelSend(t *testing.T) {
+	var payload map[string]any
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Fatalf("decode request: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-reply","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+
+	oldEndpointDiscord := discordgo.EndpointDiscord
+	oldEndpointAPI := discordgo.EndpointAPI
+	oldEndpointChannels := discordgo.EndpointChannels
+	discordgo.EndpointDiscord = server.URL + "/"
+	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
+	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
+	defer func() {
+		discordgo.EndpointDiscord = oldEndpointDiscord
+		discordgo.EndpointAPI = oldEndpointAPI
+		discordgo.EndpointChannels = oldEndpointChannels
+	}()
+
+	s, err := discordgo.New("Bot test-token")
+	if err != nil {
+		t.Fatalf("discordgo.New() error = %v", err)
+	}
+	s.Client = server.Client()
+
+	p := &Platform{session: s}
+	err = p.sendChannelReply(t.Context(), replyContext{channelID: "ch-1"}, "language set to English")
+	if err != nil {
+		t.Fatalf("sendChannelReply() error = %v", err)
+	}
+	if payload["content"] != "language set to English" {
+		t.Fatalf("content = %#v, want language set to English", payload["content"])
+	}
+	if _, ok := payload["message_reference"]; ok {
+		t.Fatalf("message_reference = %#v, want omitted when messageID is empty", payload["message_reference"])
+	}
+}
+
+// ── Dedup tests ──────────────────────────────────────────────
+
+// simulateHandlerCall mimics the dedup + dispatch logic in the MessageCreate
+// handler registered by Platform.Start.  It returns true when the message
+// was dispatched (not a duplicate).
+func (p *Platform) simulateHandlerCall(msgID, userID, userName, channelID, content string) bool {
+	// --- dedup (same logic as Start handler) ---
+	if !rememberDedupID(&p.seenMsgs, msgID) {
+		return false
+	}
+
+	msg := &core.Message{
+		SessionKey: p.makeSessionKey(channelID, userID),
+		Platform:   "discord",
+		MessageID:  msgID,
+		UserID:     userID,
+		UserName:   userName,
+		Content:    content,
+	}
+	p.handler(p, msg)
+	return true
+}
+
+// simulateInteractionHandlerCall mimics the dedup + dispatch logic shared by
+// slash commands and button interactions. It returns true when the interaction
+// was dispatched (not a duplicate).
+func (p *Platform) simulateInteractionHandlerCall(interactionID, userID, userName, channelID, content string) bool {
+	if !rememberDedupID(&p.seenInteractions, interactionID) {
+		return false
+	}
+
+	msg := &core.Message{
+		SessionKey: p.makeSessionKey(channelID, userID),
+		Platform:   "discord",
+		MessageID:  interactionID,
+		UserID:     userID,
+		UserName:   userName,
+		Content:    content,
+	}
+	p.handler(p, msg)
+	return true
+}
+
+// newTestPlatform creates a Platform suitable for unit tests (no real Discord
+// connection).  The provided handler records every dispatched message.
+func newTestPlatform(handler core.MessageHandler) *Platform {
+	return &Platform{
+		token:     "test-token",
+		allowFrom: "*",
+		handler:   handler,
+		botID:     "BOT_ID",
+		readyCh:   make(chan struct{}),
+	}
+}
+
+// TestDuplicateMessage_SameIDDeduped reproduces GitHub issue #122:
+// Discord gateway delivers the same MessageCreate event twice within ~1 ms.
+// The second delivery must be silently dropped.
+func TestDuplicateMessage_SameIDDeduped(t *testing.T) {
+	var calls int32
+	p := newTestPlatform(func(_ core.Platform, _ *core.Message) {
+		atomic.AddInt32(&calls, 1)
+	})
+
+	const msgID = "1482313396505411717"
+
+	// First delivery — must be processed.
+	if !p.simulateHandlerCall(msgID, "user1", "quabug", "ch1", "hello") {
+		t.Fatal("first delivery was incorrectly treated as duplicate")
+	}
+
+	// Second delivery (same msg_id, ~1 ms later) — must be dropped.
+	if p.simulateHandlerCall(msgID, "user1", "quabug", "ch1", "hello") {
+		t.Fatal("second delivery was not caught as duplicate")
+	}
+
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("handler called %d times, want 1", n)
+	}
+}
+
+// TestDuplicateMessage_DifferentIDsProcessed ensures distinct messages are
+// not incorrectly suppressed by dedup.
+func TestDuplicateMessage_DifferentIDsProcessed(t *testing.T) {
+	var calls int32
+	p := newTestPlatform(func(_ core.Platform, _ *core.Message) {
+		atomic.AddInt32(&calls, 1)
+	})
+
+	if !p.simulateHandlerCall("msg-1", "user1", "quabug", "ch1", "first") {
+		t.Fatal("msg-1 should be processed")
+	}
+	if !p.simulateHandlerCall("msg-2", "user1", "quabug", "ch1", "second") {
+		t.Fatal("msg-2 should be processed")
+	}
+	if !p.simulateHandlerCall("msg-3", "user1", "quabug", "ch1", "third") {
+		t.Fatal("msg-3 should be processed")
+	}
+
+	if n := atomic.LoadInt32(&calls); n != 3 {
+		t.Fatalf("handler called %d times, want 3", n)
+	}
+}
+
+// TestDuplicateMessage_ConcurrentRace fires N goroutines that all try to
+// deliver the same message simultaneously — exactly one must win.
+func TestDuplicateMessage_ConcurrentRace(t *testing.T) {
+	var calls int32
+	p := newTestPlatform(func(_ core.Platform, _ *core.Message) {
+		atomic.AddInt32(&calls, 1)
+	})
+
+	const (
+		msgID      = "race-msg-1"
+		goroutines = 50
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	start := make(chan struct{}) // barrier so all goroutines race together
+
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			p.simulateHandlerCall(msgID, "user1", "quabug", "ch1", "race")
+		}()
+	}
+
+	close(start) // release all goroutines at once
+	wg.Wait()
+
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("handler called %d times under race, want exactly 1", n)
+	}
+}
+
+// TestDuplicateMessage_MultipleDuplicateBursts sends multiple distinct
+// messages, each duplicated, and verifies that each unique message is
+// processed exactly once.
+func TestDuplicateMessage_MultipleDuplicateBursts(t *testing.T) {
+	received := make(map[string]int)
+	var mu sync.Mutex
+	p := newTestPlatform(func(_ core.Platform, msg *core.Message) {
+		mu.Lock()
+		received[msg.MessageID]++
+		mu.Unlock()
+	})
+
+	// Simulate 10 messages, each delivered twice (as observed in logs).
+	for i := 0; i < 10; i++ {
+		id := "burst-" + string(rune('A'+i))
+		p.simulateHandlerCall(id, "user1", "quabug", "ch1", "msg")
+		p.simulateHandlerCall(id, "user1", "quabug", "ch1", "msg") // duplicate
+	}
+
+	for id, count := range received {
+		if count != 1 {
+			t.Errorf("message %q processed %d times, want 1", id, count)
+		}
+	}
+	if len(received) != 10 {
+		t.Errorf("got %d unique messages, want 10", len(received))
+	}
+}
+
+// TestDuplicateInteraction_SameIDDeduped verifies the shared interaction dedup
+// path used by slash commands and button interactions.
+func TestDuplicateInteraction_SameIDDeduped(t *testing.T) {
+	var calls int32
+	p := newTestPlatform(func(_ core.Platform, _ *core.Message) {
+		atomic.AddInt32(&calls, 1)
+	})
+
+	const interactionID = "1499999999999999999"
+
+	if !p.simulateInteractionHandlerCall(interactionID, "user1", "quabug", "ch1", "/config thinking_max_len 200") {
+		t.Fatal("first interaction delivery was incorrectly treated as duplicate")
+	}
+	if p.simulateInteractionHandlerCall(interactionID, "user1", "quabug", "ch1", "/config thinking_max_len 200") {
+		t.Fatal("second interaction delivery was not caught as duplicate")
+	}
+
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("handler called %d times, want 1", n)
+	}
+}
+
+func TestDuplicateInteraction_ConcurrentRace(t *testing.T) {
+	var calls int32
+	p := newTestPlatform(func(_ core.Platform, _ *core.Message) {
+		atomic.AddInt32(&calls, 1)
+	})
+
+	const (
+		interactionID = "race-interaction-1"
+		goroutines    = 50
+	)
+
+	var wg sync.WaitGroup
+	wg.Add(goroutines)
+	start := make(chan struct{})
+
+	for i := 0; i < goroutines; i++ {
+		go func() {
+			defer wg.Done()
+			<-start
+			p.simulateInteractionHandlerCall(interactionID, "user1", "quabug", "ch1", "cmd:new")
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	if n := atomic.LoadInt32(&calls); n != 1 {
+		t.Fatalf("handler called %d times under race, want exactly 1", n)
+	}
+}
+
+// ── @everyone mention tests ──────────────────────────────────
+
+func TestIsDiscordBotMention_Everyone(t *testing.T) {
+	tests := []struct {
+		name                       string
+		respondToAtEveryoneAndHere bool
+		mentionEveryone            bool
+		want                       bool
+	}{
+		{"enabled + @everyone", true, true, true},
+		{"disabled + @everyone", false, true, false},
+		{"enabled + no @everyone", true, false, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &discordgo.MessageCreate{
+				Message: &discordgo.Message{
+					MentionEveryone: tt.mentionEveryone,
+					Content:         "hello",
+					Author:          &discordgo.User{ID: "user1"},
+				},
+			}
+			got := isDiscordBotMention(m, "bot1", "", tt.respondToAtEveryoneAndHere)
+			if got != tt.want {
+				t.Errorf("isDiscordBotMention(respondToAtEveryoneAndHere=%v, MentionEveryone=%v) = %v, want %v",
+					tt.respondToAtEveryoneAndHere, tt.mentionEveryone, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsDiscordBotMention_ManagedRole(t *testing.T) {
+	tests := []struct {
+		name       string
+		content    string
+		mentionIDs []string
+		want       bool
+	}{
+		{"self managed role in content", "<@&role1> please review", nil, true},
+		{"self managed role metadata", "please review", []string{"role1"}, true},
+		{"another bot role", "<@&role2> please review", []string{"role2"}, false},
+		{"everyone is not an addressed bot", "@everyone please review", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := &discordgo.MessageCreate{Message: &discordgo.Message{Content: tt.content}}
+			m.MentionRoles = tt.mentionIDs
+			if got := isDiscordBotMention(m, "bot1", "role1", false); got != tt.want {
+				t.Errorf("isDiscordBotMention() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// ── Mention tests ────────────────────────────────────────────
+
+// TestStripDiscordMention verifies mention stripping helper.
+func TestStripDiscordMention(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		botID   string
+		want    string
+	}{
+		{"strips bot mention at start", "<@123456> hello", "123456", "hello"},
+		{"strips bot mention with ! prefix", "<@!123456> hello", "123456", "hello"},
+		{"strips bot mention in middle", "hey <@123456> do this", "123456", "hey  do this"},
+		{"no mention", "hello world", "123456", "hello world"},
+		{"only mention", "<@123456>", "123456", ""},
+		{"different bot ID unchanged", "<@999999> hello", "123456", "<@999999> hello"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := stripDiscordMention(tt.content, tt.botID)
+			if got != tt.want {
+				t.Errorf("stripDiscordMention(%q, %q) = %q, want %q",
+					tt.content, tt.botID, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReplyContextForDeferredInteractionFallback(t *testing.T) {
+	cid := "chan-1"
+	tests := []struct {
+		name string
+		ch   *discordgo.Channel
+		want replyContext
+	}{
+		{"nil channel", nil, replyContext{channelID: cid}},
+		{"guild text", &discordgo.Channel{ID: cid, Type: discordgo.ChannelTypeGuildText}, replyContext{channelID: cid}},
+		{"public thread", &discordgo.Channel{ID: cid, Type: discordgo.ChannelTypeGuildPublicThread}, replyContext{channelID: cid, threadID: cid}},
+		{"private thread", &discordgo.Channel{ID: cid, Type: discordgo.ChannelTypeGuildPrivateThread}, replyContext{channelID: cid, threadID: cid}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := replyContextForDeferredInteractionFallback(tt.ch, cid)
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("got %+v want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestClassifyAttachments_RoutesPDFAndOtherFilesToFiles(t *testing.T) {
+	payloads := map[string][]byte{
+		"https://cdn.discord/pdf":   []byte("%PDF-1.4 pretend"),
+		"https://cdn.discord/zip":   []byte("PK\x03\x04 pretend"),
+		"https://cdn.discord/png":   []byte("\x89PNG pretend"),
+		"https://cdn.discord/ogg":   []byte("OggS pretend"),
+		"https://cdn.discord/blank": []byte("legacy image bytes"),
+	}
+	download := func(u string) ([]byte, error) {
+		data, ok := payloads[u]
+		if !ok {
+			return nil, fmt.Errorf("unexpected url %s", u)
+		}
+		return data, nil
+	}
+
+	atts := []*discordgo.MessageAttachment{
+		{URL: "https://cdn.discord/pdf", ContentType: "application/pdf", Filename: "report.pdf"},
+		{URL: "https://cdn.discord/zip", ContentType: "application/zip", Filename: "bundle.zip"},
+		{URL: "https://cdn.discord/png", ContentType: "image/png", Filename: "shot.png", Width: 1024, Height: 768},
+		{URL: "https://cdn.discord/ogg", ContentType: "audio/ogg", Filename: "voice.ogg"},
+		{URL: "https://cdn.discord/blank", ContentType: "", Filename: "legacy.jpg", Width: 640, Height: 480},
+	}
+
+	images, files, audio, _ := classifyAttachments(atts, download)
+
+	if len(images) != 2 {
+		t.Fatalf("images = %d, want 2 (png + empty-ct fallback)", len(images))
+	}
+	if images[0].FileName != "shot.png" || images[0].MimeType != "image/png" {
+		t.Fatalf("images[0] = %+v, want png attachment", images[0])
+	}
+	if images[1].FileName != "legacy.jpg" {
+		t.Fatalf("images[1] = %+v, want legacy jpg via width/height fallback", images[1])
+	}
+
+	if len(files) != 2 {
+		t.Fatalf("files = %d, want 2 (pdf + zip)", len(files))
+	}
+	gotNames := []string{files[0].FileName, files[1].FileName}
+	if !reflect.DeepEqual(gotNames, []string{"report.pdf", "bundle.zip"}) {
+		t.Fatalf("file names = %v, want [report.pdf bundle.zip]", gotNames)
+	}
+	if files[0].MimeType != "application/pdf" || string(files[0].Data) != "%PDF-1.4 pretend" {
+		t.Fatalf("files[0] = %+v, want downloaded pdf bytes", files[0])
+	}
+
+	if audio == nil || audio.Format != "ogg" || string(audio.Data) != "OggS pretend" {
+		t.Fatalf("audio = %+v, want ogg voice attachment", audio)
+	}
+}
+
+func TestClassifyAttachments_SkipsFailedDownloadsButKeepsSiblings(t *testing.T) {
+	download := func(u string) ([]byte, error) {
+		if strings.HasSuffix(u, "broken") {
+			return nil, fmt.Errorf("boom")
+		}
+		return []byte("ok"), nil
+	}
+
+	atts := []*discordgo.MessageAttachment{
+		{URL: "https://cdn.discord/broken", ContentType: "application/pdf", Filename: "bad.pdf"},
+		{URL: "https://cdn.discord/good", ContentType: "application/pdf", Filename: "good.pdf"},
+	}
+
+	_, files, _, missed := classifyAttachments(atts, download)
+	if len(missed) != 1 || missed[0] != "bad.pdf" {
+		t.Fatalf("missed = %v, want bad.pdf", missed)
+	}
+	if len(files) != 1 || files[0].FileName != "good.pdf" {
+		t.Fatalf("files = %+v, want only good.pdf", files)
+	}
+}
+
+// ── isGroupReplyAllGuild tests ────────────────────────────────
+
+func TestIsGroupReplyAllGuild_EmptyListReturnsFalse(t *testing.T) {
+	p := &Platform{}
+	if p.isGroupReplyAllGuild("G123") {
+		t.Fatal("empty groupReplyAllGuilds should return false")
+	}
+}
+
+func TestIsGroupReplyAllGuild_WildcardMatchesAnyGuild(t *testing.T) {
+	p := &Platform{groupReplyAllGuilds: []string{"*"}}
+	if !p.isGroupReplyAllGuild("any-guild-id") {
+		t.Fatal("wildcard '*' should match any guild ID")
+	}
+}
+
+func TestIsGroupReplyAllGuild_SpecificGuildMatches(t *testing.T) {
+	p := &Platform{groupReplyAllGuilds: []string{"G-A", "G-B"}}
+	if !p.isGroupReplyAllGuild("G-A") {
+		t.Fatal("G-A should match")
+	}
+	if !p.isGroupReplyAllGuild("G-B") {
+		t.Fatal("G-B should match")
+	}
+}
+
+func TestIsGroupReplyAllGuild_UnknownGuildReturnsFalse(t *testing.T) {
+	p := &Platform{groupReplyAllGuilds: []string{"G-A", "G-B"}}
+	if p.isGroupReplyAllGuild("G-OTHER") {
+		t.Fatal("unlisted guild G-OTHER should not match")
+	}
+}
+
+// ── applyReferencedMessage tests ─────────────────────────────
+
+func TestApplyReferencedMessage_PrependsAuthorAndContent(t *testing.T) {
+	ref := &discordgo.Message{
+		Author:  &discordgo.User{Username: "alice"},
+		Content: "hello world",
+	}
+	content, images := applyReferencedMessage(ref, "my reply", nil, nil)
+
+	wantContent := "[replying to alice: hello world]\nmy reply"
+	if content != wantContent {
+		t.Fatalf("content = %q, want %q", content, wantContent)
+	}
+	if len(images) != 0 {
+		t.Fatalf("images = %v, want empty", images)
+	}
+}
+
+func TestApplyReferencedMessage_NoAuthorUsesEmptyString(t *testing.T) {
+	ref := &discordgo.Message{Content: "anon msg"}
+	content, _ := applyReferencedMessage(ref, "reply", nil, nil)
+
+	if !strings.Contains(content, "[replying to : anon msg]") {
+		t.Fatalf("content = %q, want empty author placeholder", content)
+	}
+}
+
+func TestApplyReferencedMessage_DownloadsAndPrependsImages(t *testing.T) {
+	imgData := []byte("fake-png")
+	download := func(u string) ([]byte, error) {
+		return imgData, nil
+	}
+	ref := &discordgo.Message{
+		Author:  &discordgo.User{Username: "bob"},
+		Content: "see this",
+		Attachments: []*discordgo.MessageAttachment{
+			{URL: "https://cdn/img.png", ContentType: "image/png", Filename: "img.png", Width: 100, Height: 100},
+		},
+	}
+	existing := []core.ImageAttachment{{MimeType: "image/jpeg", Data: []byte("existing"), FileName: "old.jpg"}}
+
+	_, images := applyReferencedMessage(ref, "reply", existing, download)
+
+	if len(images) != 2 {
+		t.Fatalf("images len = %d, want 2", len(images))
+	}
+	// Referenced image is prepended — it comes first.
+	if images[0].FileName != "img.png" {
+		t.Fatalf("images[0].FileName = %q, want img.png (referenced image should be prepended)", images[0].FileName)
+	}
+	if images[1].FileName != "old.jpg" {
+		t.Fatalf("images[1].FileName = %q, want old.jpg", images[1].FileName)
+	}
+}
+
+func TestApplyReferencedMessage_SkipsNonImageAttachments(t *testing.T) {
+	ref := &discordgo.Message{
+		Content: "has doc",
+		Attachments: []*discordgo.MessageAttachment{
+			// Width/Height == 0 means it's not an image — must be skipped.
+			{URL: "https://cdn/doc.pdf", ContentType: "application/pdf", Filename: "doc.pdf"},
+		},
+	}
+	download := func(u string) ([]byte, error) {
+		t.Fatal("download should not be called for non-image attachments")
+		return nil, nil
+	}
+
+	_, images := applyReferencedMessage(ref, "reply", nil, download)
+	if len(images) != 0 {
+		t.Fatalf("images = %v, want empty — PDF should not be forwarded as image", images)
+	}
+}
+
+func TestApplyReferencedMessage_SkipsFailedImageDownloads(t *testing.T) {
+	download := func(u string) ([]byte, error) {
+		return nil, fmt.Errorf("network error")
+	}
+	ref := &discordgo.Message{
+		Content: "broken image",
+		Attachments: []*discordgo.MessageAttachment{
+			{URL: "https://cdn/img.png", ContentType: "image/png", Filename: "img.png", Width: 100, Height: 100},
+		},
+	}
+
+	_, images := applyReferencedMessage(ref, "reply", nil, download)
+	if len(images) != 0 {
+		t.Fatalf("images = %v, want empty — failed download should be skipped", images)
+	}
+}
+
+// ── workspace-aware command routing (ChannelKey) test ─────────
+
+// TestDispatchMessage_SetsChannelKeyForThreadIsolation verifies that when
+// thread_isolation is enabled the dispatched message carries a ChannelKey equal
+// to the parent channel ID so that multi-workspace binding resolution uses the
+// parent channel rather than the ephemeral thread ID.
+func TestDispatchMessage_SetsChannelKeyForThreadIsolation(t *testing.T) {
+	parentChannelID := "parent-ch-999"
+	threadID := "thread-999"
+
+	var got *core.Message
+	p := newTestPlatform(func(_ core.Platform, msg *core.Message) {
+		got = msg
+	})
+	p.threadIsolation = true
+	p.botID = "BOT_ID"
+
+	ops := fakeThreadOps{
+		resolveChannel: func(channelID string) (*discordgo.Channel, error) {
+			// The message is in a guild text channel (not a thread), so we return
+			// a non-thread type to trigger the "create thread" path.
+			return &discordgo.Channel{ID: channelID, Type: discordgo.ChannelTypeGuildText}, nil
+		},
+		startThread: func(channelID, messageID, name string, archiveDuration int) (*discordgo.Channel, error) {
+			return &discordgo.Channel{
+				ID:       threadID,
+				Type:     discordgo.ChannelTypeGuildPublicThread,
+				ParentID: parentChannelID,
+			}, nil
+		},
+		joinThread: func(threadID string) error { return nil },
+	}
+
+	m := &discordgo.MessageCreate{Message: &discordgo.Message{
+		ID:        "msg-ws-key",
+		ChannelID: parentChannelID,
+		GuildID:   "G-ws",
+		Content:   "hello",
+		Author:    &discordgo.User{ID: "U1", Username: "user1"},
+	}}
+
+	p.threadOps = ops
+	threadSessionKey, rctx, _, err := p.resolveThreadReplyContext(m)
+	if err != nil {
+		t.Fatalf("resolveThreadReplyContext error: %v", err)
+	}
+
+	msg := &core.Message{
+		SessionKey: threadSessionKey,
+		ChannelKey: parentChannelID,
+		Platform:   "discord",
+		ChannelID:  m.ChannelID,
+		MessageID:  m.Message.ID,
+		UserID:     m.Author.ID,
+		Content:    m.Message.Content,
+		ReplyCtx:   rctx,
+	}
+	p.dispatchMessage(msg)
+
+	if got == nil {
+		t.Fatal("message was not dispatched")
+	}
+	if got.ChannelKey != parentChannelID {
+		t.Fatalf("ChannelKey = %q, want %q", got.ChannelKey, parentChannelID)
+	}
+	if got.SessionKey == got.ChannelKey {
+		t.Fatal("SessionKey should differ from ChannelKey (thread ID vs parent channel)")
+	}
+}
+
+// ── Async recovery loop tests ─────────────────────────────────
+
+// TestPlatformImplementsAsyncRecoverable ensures the Discord platform satisfies
+// core.AsyncRecoverablePlatform so engine.Start treats a transient gateway
+// error as "still pending" rather than "permanently failed". Before this
+// change a single EOF on first connect (release-gate 2026-06-14) put the
+// platform offline until cc-connect was manually restarted.
+func TestPlatformImplementsAsyncRecoverable(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token":          "discord-token",
+		"progress_style": "compact",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if _, ok := pAny.(core.AsyncRecoverablePlatform); !ok {
+		t.Fatalf("platform type %T does not implement core.AsyncRecoverablePlatform", pAny)
+	}
+}
+
+type recordingLifecycleHandler struct {
+	mu          sync.Mutex
+	unavailable []error
+	ready       int
+}
+
+func (h *recordingLifecycleHandler) OnPlatformReady(_ core.Platform) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.ready++
+}
+
+func (h *recordingLifecycleHandler) OnPlatformUnavailable(_ core.Platform, err error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.unavailable = append(h.unavailable, err)
+}
+
+// TestStartReturnsImmediatelyAndStopCancelsLoop verifies Start() returns nil
+// without blocking on the gateway handshake (so a slow/unreachable Discord
+// endpoint cannot stall engine startup) and Stop() unwinds the recovery
+// goroutine deterministically.
+func TestStartReturnsImmediatelyAndStopCancelsLoop(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token": "discord-token",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	p := basePlatformFor(t, pAny)
+	handler := &recordingLifecycleHandler{}
+	p.SetLifecycleHandler(handler)
+
+	startDone := make(chan error, 1)
+	go func() {
+		startDone <- p.Start(func(_ core.Platform, _ *core.Message) {})
+	}()
+
+	select {
+	case err := <-startDone:
+		if err != nil {
+			t.Fatalf("Start() error = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Start() did not return within 2s — should be non-blocking once recovery loop owns the connect")
+	}
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop() error = %v", err)
+	}
+
+	if !p.isStopping() {
+		t.Fatal("isStopping() = false after Stop()")
+	}
+}
+
+// TestStopBeforeFirstConnectAttempt covers the path where Stop() races the
+// first connect attempt — the loop must observe the cancel signal and exit
+// without panicking, even if no session was ever opened.
+func TestStopBeforeFirstConnectAttempt(t *testing.T) {
+	pAny, err := New(map[string]any{
+		"token": "discord-token",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	p := basePlatformFor(t, pAny)
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop() before Start() error = %v, want nil", err)
+	}
+}
+
+// basePlatformFor unwraps the optional progressPlatform wrapper so tests can
+// reach the methods that live on *Platform directly (Start / Stop /
+// SetLifecycleHandler / isStopping).
+func basePlatformFor(t *testing.T, pAny core.Platform) *Platform {
+	t.Helper()
+	switch v := pAny.(type) {
+	case *Platform:
+		return v
+	case *progressPlatform:
+		return v.Platform
+	default:
+		t.Fatalf("unexpected platform type %T", pAny)
+		return nil
+	}
+}
+
+func TestCleanBotTextAndNotices(t *testing.T) {
+	in := "好了 <@100000000000000012> 你来\n\n*gpt-6.1-sol · high · 剩余 99% · ~/im-bridge/longniang*"
+	got := cleanBotText(in, []*discordgo.User{{ID: "100000000000000012", Username: "龙娘"}})
+	if got != "好了 @龙娘 你来" {
+		t.Fatalf("got %q", got)
+	}
+	if got := cleanBotText("*claude-opus-5-5 · out 156 · in 2 cw 10.0k · ctx 12%\n~/im-bridge/claude*", nil); got != "" {
+		t.Fatalf("footer-only chunk should be empty, got %q", got)
+	}
+	if got := cleanBotText("一条鱼压在我身上。\n\n*claude-opus-5-5 · out 257 · ctx 12%\n~/im-bridge/claude*", nil); got != "一条鱼压在我身上。" {
+		t.Fatalf("multi-line footer not stripped: %q", got)
+	}
+	if cleanBotText("*强调* 一下", nil) != "*强调* 一下" {
+		t.Fatal("inline emphasis is not a footer")
+	}
+	for _, n := range []string{"📬 消息已收到，将在当前任务完成后处理。", "✅ 新会话已创建", "↪ 已插入"} {
+		if !isBotNotice(n) {
+			t.Errorf("%q should be a notice", n)
+		}
+	}
+	for _, n := range []string{"❌ 错误: 启动 Agent 会话失败", "⚠️ 这一轮卡住超过 10 分钟"} {
+		if isBotNotice(n) {
+			t.Errorf("%q is an error report and must reach the lead", n)
+		}
+	}
+	if isBotNotice("本龙在呢") {
+		t.Error("chat is not a notice")
+	}
+}
+
+// conest: group_reply_all_channels limits listening without @ to the wizard's default channel.
+func TestReplyAllHere_ChannelScope(t *testing.T) {
+	p := &Platform{groupReplyAllGuilds: []string{"*"}}
+	if !p.replyAllHere("G", "C-any", "") {
+		t.Fatal("no channel list: every channel of the guild")
+	}
+	p.groupReplyAllChannels = []string{"C-home"}
+	if !p.replyAllHere("G", "C-home", "") || !p.replyAllHere("G", "T-1", "C-home") {
+		t.Fatal("default channel and its threads listen without @")
+	}
+	if p.replyAllHere("G", "C-other", "") {
+		t.Fatal("other channels need an @")
+	}
+	p.groupReplyAllGuilds = nil
+	if p.replyAllHere("G", "C-home", "") {
+		t.Fatal("group_reply_all off: channel list alone does nothing")
+	}
+}
+
+func TestNewParsesGroupReplyAllChannels(t *testing.T) {
+	pl, err := New(map[string]any{"token": "x", "group_reply_all": true, "group_reply_all_channels": " 1, 2 "})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dp *Platform
+	switch v := pl.(type) {
+	case *Platform:
+		dp = v
+	case *progressPlatform:
+		dp = v.Platform
+	}
+	if got := dp.groupReplyAllChannels; len(got) != 2 || got[0] != "1" || got[1] != "2" {
+		t.Fatalf("channels = %v", got)
+	}
+}
+
+func TestReferencedMessage_OnlyKnownOwnOutputCanShorten(t *testing.T) {
+	p := &Platform{botID: "self"}
+	ref := &discordgo.Message{ID: "post", ChannelID: "chan", Author: &discordgo.User{ID: "self", Username: "橘"}, Content: strings.Repeat("字", 90), Timestamp: time.Now()}
+	if r := p.messageReference(ref); r == nil || r.Short != "" {
+		t.Fatal("unseen cron/status output must stay full")
+	}
+	p.turnSent.add("chan", "post")
+	proposal := p.messageReference(ref)
+	full, _ := applyReferencedMessage(ref, "request", nil, nil)
+	if proposal == nil || proposal.Full+"request" != full {
+		t.Fatal("sender wrapper changed")
+	}
+	if want := "[replying to 橘: " + strings.Repeat("字", 80) + "（你自己的上一条，已在上文）]\n"; proposal.Short != want {
+		t.Fatalf("short reference = %q", proposal.Short)
+	}
+	ref.Author.ID = "other"
+	if r := p.messageReference(ref); r == nil || r.Short != "" {
+		t.Fatal("teammate reference shortened")
+	}
+	ref.Author.ID = "self"
+	ref.Timestamp = time.Time{}
+	if r := p.messageReference(ref); r == nil || r.Short != "" {
+		t.Fatal("unknown timestamp shortened")
+	}
+}
+
+// PR #377 review: the user a reply pings by default is not an @ the text wrote.
+func TestMentionIDsOnlyExplicit(t *testing.T) {
+	users := []*discordgo.User{{ID: "111"}, {ID: "222"}, {ID: "333"}}
+	got := mentionIDs("<@111> 再派一件 <@!333>", users) // 222 = the replied-to author
+	if len(got) != 2 || got[0] != "111" || got[1] != "333" {
+		t.Fatalf("mentionIDs = %v, want [111 333]", got)
+	}
+	if got := mentionIDs("收到", users[1:2]); len(got) != 0 {
+		t.Fatalf("reply ping only: mentionIDs = %v, want none", got)
+	}
+}
+
+// TestReferencedMessageNameCalledDoesNotTrigger verifies that when a user replies
+// to a message whose text starts with a bot's name (e.g. "橘，这是上一条内容"),
+// the bot does not falsely consider itself mentioned via nameCalled on the prepended reference.
+func TestReferencedMessageNameCalledDoesNotTrigger(t *testing.T) {
+	p := &Platform{
+		botID:   "bot1",
+		botName: "橘",
+	}
+	p.channelNameCache.Store("ch-1", "test-channel")
+	var dispatched *core.Message
+	p.handler = func(_ core.Platform, msg *core.Message) {
+		dispatched = msg
+	}
+
+	ref := &discordgo.Message{
+		ID:        "m-ref-1",
+		ChannelID: "ch-1",
+		Author:    &discordgo.User{ID: "bot1", Username: "橘"},
+		Content:   "橘，请确认上一条指令状态",
+	}
+	m := &discordgo.MessageCreate{
+		Message: &discordgo.Message{
+			ID:                "m-user-2",
+			ChannelID:         "ch-1",
+			GuildID:           "", // direct message / DM to pass guildAllowed
+			Author:            &discordgo.User{ID: "user1", Username: "testuser"},
+			Content:           "请检查并确认任务状态",
+			Timestamp:         time.Now(),
+			ReferencedMessage: ref,
+		},
+	}
+
+	p.handleIncoming(nil, m, nil)
+
+	if dispatched == nil {
+		t.Fatal("expected message to be dispatched, but got nil")
+	}
+	if dispatched.Mentioned {
+		t.Fatalf("dispatched.Mentioned = true, want false (referenced message text should not trigger nameCalled for %s)", p.botName)
+	}
+}

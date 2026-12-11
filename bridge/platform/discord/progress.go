@@ -1,0 +1,604 @@
+package discord
+
+import (
+	"fmt"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/chenhg5/cc-connect/core/model"
+
+	"github.com/bwmarrin/discordgo"
+	"github.com/chenhg5/cc-connect/core"
+)
+
+const (
+	maxDiscordEmbedTitleLen     = 256
+	maxDiscordProgressDescLen   = 3500
+	maxDiscordProgressLineLen   = 80 // maomao fork: one short line per step (was 220)
+	maxDiscordProgressFooterLen = 512
+)
+
+// buildDiscordPreviewMessageView renders a preview in a view (细节/简略). Only
+// the progress card carries the buttons; the sub-agent table follows the
+// progress card's choice (card_view.go).
+func buildDiscordPreviewMessageView(content string, view cardView) *discordgo.MessageSend {
+	if table, ok := core.ParseSubTaskTablePayload(content); ok {
+		return &discordgo.MessageSend{
+			Embeds: []*discordgo.MessageEmbed{buildDiscordSubTaskEmbedView(table, view)},
+		}
+	}
+	if payload, ok := core.ParseProgressCardPayload(content); ok {
+		embed, cur, total := buildDiscordProgressEmbedPage(payload, view, -1)
+		return &discordgo.MessageSend{
+			Embeds:     []*discordgo.MessageEmbed{embed},
+			Components: cardViewComponentsPaged(view, payload.Lang, cur, total),
+		}
+	}
+	return &discordgo.MessageSend{
+		Content: trimDiscordRunes(content, maxDiscordLen),
+	}
+}
+
+// buildDiscordPreviewEditViewPage is buildDiscordPreviewEditView on a given
+// 细节 page (-1 = the newest, following new lines).
+func buildDiscordPreviewEditViewPage(channelID, messageID, content string, view cardView, page int) *discordgo.MessageEdit {
+	edit := discordgo.NewMessageEdit(channelID, messageID)
+	if table, ok := core.ParseSubTaskTablePayload(content); ok {
+		edit.SetContent("")
+		edit.SetEmbeds([]*discordgo.MessageEmbed{buildDiscordSubTaskEmbedView(table, view)})
+		components := []discordgo.MessageComponent{}
+		edit.Components = &components
+		return edit
+	}
+	if payload, ok := core.ParseProgressCardPayload(content); ok {
+		edit.SetContent("")
+		embed, cur, total := buildDiscordProgressEmbedPage(payload, view, page)
+		edit.SetEmbeds([]*discordgo.MessageEmbed{embed})
+		components := cardViewComponentsPaged(view, payload.Lang, cur, total)
+		edit.Components = &components
+		return edit
+	}
+	edit.SetContent(trimDiscordRunes(content, maxDiscordLen))
+	edit.SetEmbeds([]*discordgo.MessageEmbed{})
+	return edit
+}
+
+func buildDiscordProgressEmbedView(payload *core.ProgressCardPayload, view cardView) *discordgo.MessageEmbed {
+	embed, _, _ := buildDiscordProgressEmbedPage(payload, view, -1)
+	return embed
+}
+
+// buildDiscordProgressEmbedPage renders the card in a view; 细节 shows page
+// `page` of every line in full (-1 = the newest page). It returns the page
+// shown and the page count (1 for 简略).
+func buildDiscordProgressEmbedPage(payload *core.ProgressCardPayload, view cardView, page int) (*discordgo.MessageEmbed, int, int) {
+	if payload == nil {
+		return &discordgo.MessageEmbed{Description: " "}, 0, 1
+	}
+	agent := discordProgressAgentLabel(payload.Agent)
+	title, color, footer := discordProgressStateMeta(payload.State, payload.Lang, agent)
+	cur, total := 0, 1
+	var desc string
+	if view == cardViewBrief {
+		desc = buildDiscordProgressBrief(payload)
+	} else {
+		pages := buildDiscordProgressDetailPages(payload)
+		total = len(pages)
+		cur = clampCardPage(page, total)
+		desc = pages[cur]
+	}
+	embed := &discordgo.MessageEmbed{
+		Title:       trimDiscordRunes(title, maxDiscordEmbedTitleLen),
+		Description: desc,
+		Color:       color,
+	}
+	if footer = strings.TrimSpace(footer); footer != "" {
+		embed.Footer = &discordgo.MessageEmbedFooter{
+			Text: trimDiscordRunes(footer, maxDiscordProgressFooterLen),
+		}
+	}
+	return embed, cur, total
+}
+
+// buildDiscordProgressBrief is the 简略 progress card: the 「第N步 · 用时」 head,
+// then one line per tool step — tool name and 成功/失败 (进行中 while it runs).
+// No thinking, prompt, command text or tool output.
+func buildDiscordProgressBrief(payload *core.ProgressCardPayload) string {
+	type step struct {
+		tool  string
+		state int // 0 running, 1 ok, 2 failed
+	}
+	var steps []step
+	open := func(tool string) int {
+		for i := len(steps) - 1; i >= 0; i-- {
+			if steps[i].state == 0 && (tool == "" || steps[i].tool == tool) {
+				return i
+			}
+		}
+		return -1
+	}
+	for _, item := range discordProgressItems(payload) {
+		tool := strings.TrimSpace(item.Tool)
+		switch item.Kind {
+		case model.ProgressEntryToolUse:
+			steps = append(steps, step{tool: tool})
+		case model.ProgressEntryToolResult:
+			st := 1
+			if discordProgressItemFailed(item) {
+				st = 2
+			}
+			if i := open(tool); i >= 0 {
+				steps[i].state = st
+			} else {
+				// A repeated result updates its closed step, not another execution.
+				last := -1
+				for i := len(steps) - 1; i >= 0; i-- {
+					if tool == "" || steps[i].tool == tool {
+						last = i
+						break
+					}
+				}
+				if last >= 0 {
+					steps[last].state = st
+				} else {
+					steps = append(steps, step{tool: tool, state: st})
+				}
+			}
+		case model.ProgressEntryError:
+			if i := open(""); i >= 0 {
+				steps[i].state = 2
+			}
+		}
+	}
+	lines := []string{buildDiscordProgressBarLine(&core.ProgressCardPayload{
+		Lang: payload.Lang, Steps: payload.Steps, ElapsedSec: payload.ElapsedSec,
+	}, nil)}
+	zh := normalizeDiscordProgressLang(payload.Lang) == "zh"
+	running := payload.State == core.ProgressCardStateRunning || payload.State == ""
+	// #1197: 简略 stays a one-line bar — the head and the newest step only;
+	// the card now keeps every line for 细节.
+	if len(steps) > 1 {
+		steps = steps[len(steps)-1:]
+	}
+	for _, s := range steps {
+		name := s.tool
+		if name == "" {
+			name = discordProgressToolLabel(payload.Lang)
+		}
+		name = trimDiscordRunes(name, maxDiscordProgressLineLen)
+		switch {
+		case s.state == 1 && zh:
+			lines = append(lines, "✅ "+name+" · 成功")
+		case s.state == 1:
+			lines = append(lines, "✅ "+name+" · ok")
+		case s.state == 2 && zh:
+			lines = append(lines, "❌ "+name+" · 失败")
+		case s.state == 2:
+			lines = append(lines, "❌ "+name+" · failed")
+		case running && zh:
+			lines = append(lines, "🔧 "+name+" · 进行中")
+		case running:
+			lines = append(lines, "🔧 "+name+" · running")
+		default:
+			lines = append(lines, "🔧 "+name)
+		}
+	}
+	desc := trimDiscordRunes(strings.Join(lines, "\n"), maxDiscordProgressDescLen)
+	if strings.TrimSpace(desc) == "" {
+		return " "
+	}
+	return desc
+}
+
+func discordProgressItemFailed(item model.ProgressCardEntry) bool {
+	if item.Success != nil {
+		return !*item.Success
+	}
+	if item.ExitCode != nil && *item.ExitCode != 0 {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(item.Status)) {
+	case "failed", "failure", "error":
+		return true
+	}
+	return false
+}
+
+// progressCardRender is the 细节/简略 renderer of a progress card message.
+func progressCardRender(content string) (cardRender, bool) {
+	payload, ok := core.ParseProgressCardPayload(content)
+	if !ok {
+		return cardRender{}, false
+	}
+	return cardRender{lang: payload.Lang, src: cardSource{Kind: cardKindProgress, Content: content, Lang: payload.Lang}, embeds: func(v cardView) []*discordgo.MessageEmbed {
+		return []*discordgo.MessageEmbed{buildDiscordProgressEmbedView(payload, v)}
+	}, pages: func(v cardView, page int) ([]*discordgo.MessageEmbed, int, int) {
+		embed, cur, total := buildDiscordProgressEmbedPage(payload, v, page)
+		return []*discordgo.MessageEmbed{embed}, cur, total
+	}}, true
+}
+
+func discordProgressItems(payload *core.ProgressCardPayload) []model.ProgressCardEntry {
+	if payload == nil {
+		return nil
+	}
+	if len(payload.Items) > 0 {
+		return payload.Items
+	}
+	out := make([]model.ProgressCardEntry, 0, len(payload.Entries))
+	for _, entry := range payload.Entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		out = append(out, model.ProgressCardEntry{
+			Kind: model.ProgressEntryInfo,
+			Text: entry,
+		})
+	}
+	return out
+}
+
+func buildDiscordProgressLine(item model.ProgressCardEntry, lang string) string {
+	return buildDiscordProgressLineN(item, lang, maxDiscordProgressLineLen)
+}
+
+func buildDiscordProgressLineN(item model.ProgressCardEntry, lang string, lineLen int) string {
+	text := compactDiscordProgressText(item.Text)
+	n := lineLen - 2
+	switch item.Kind {
+	case model.ProgressEntryThinking:
+		return "💭 " + trimDiscordRunes(text, n)
+	case model.ProgressEntryToolUse:
+		return "🔧 " + trimDiscordRunes(buildDiscordToolUseSummary(item, lang), n)
+	case model.ProgressEntryToolResult:
+		return "🧾 " + trimDiscordRunes(buildDiscordToolResultSummary(item, lang), n)
+	case model.ProgressEntryError:
+		return "❌ " + trimDiscordRunes(text, n)
+	default:
+		return "• " + trimDiscordRunes(text, n)
+	}
+}
+
+func buildDiscordToolUseSummary(item model.ProgressCardEntry, lang string) string {
+	toolName := strings.TrimSpace(item.Tool)
+	if toolName == "" {
+		toolName = discordProgressToolLabel(lang)
+	}
+	text := compactDiscordProgressText(item.Text)
+	if text == "" {
+		return toolName
+	}
+	return toolName + " — " + text
+}
+
+func buildDiscordToolResultSummary(item model.ProgressCardEntry, lang string) string {
+	toolName := strings.TrimSpace(item.Tool)
+	text := compactDiscordProgressText(item.Text)
+	meta := make([]string, 0, 3)
+
+	if status := discordProgressStatusText(item, lang); status != "" {
+		meta = append(meta, status)
+	}
+	if item.ExitCode != nil {
+		meta = append(meta, fmt.Sprintf("exit %d", *item.ExitCode))
+	}
+	if text != "" {
+		duplicate := false
+		for _, part := range meta {
+			if strings.EqualFold(part, text) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			meta = append(meta, text)
+		}
+	}
+	if len(meta) == 0 {
+		meta = append(meta, discordProgressNoOutputText(lang))
+	}
+	if toolName == "" {
+		return strings.Join(meta, " · ")
+	}
+	return toolName + " — " + strings.Join(meta, " · ")
+}
+
+func discordProgressStateMeta(state core.ProgressCardState, lang string, agent string) (title string, color int, footer string) {
+	switch state {
+	case core.ProgressCardStateCompleted:
+		return fmt.Sprintf("%s · %s", agent, discordProgressCompletedText(lang)), 0x57F287, discordProgressCompletedFooter(lang)
+	case core.ProgressCardStateFailed:
+		return fmt.Sprintf("%s · %s", agent, discordProgressFailedText(lang)), 0xED4245, discordProgressFailedFooter(lang)
+	case core.ProgressCardStateSilent:
+		return fmt.Sprintf("%s · %s", agent, discordProgressCompletedText(lang)), 0x57F287, discordProgressSilentFooter(lang)
+	case core.ProgressCardStateAborted:
+		return fmt.Sprintf("%s · %s", agent, discordProgressAbortedText(lang)), 0x95A5A6, discordProgressAbortedFooter(lang)
+	default:
+		return fmt.Sprintf("%s · %s", agent, discordProgressRunningText(lang)), 0x5865F2, ""
+	}
+}
+
+func discordProgressAgentLabel(agent string) string {
+	agent = strings.TrimSpace(agent)
+	if agent == "" {
+		return "Agent"
+	}
+	return agent
+}
+
+func discordProgressRunningText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "处理中"
+	case "zh-tw":
+		return "處理中"
+	case "ja":
+		return "処理中"
+	case "es":
+		return "Procesando"
+	default:
+		return "Processing"
+	}
+}
+
+func discordProgressCompletedText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "已完成"
+	case "zh-tw":
+		return "已完成"
+	case "ja":
+		return "完了"
+	case "es":
+		return "Completado"
+	default:
+		return "Completed"
+	}
+}
+
+func discordProgressFailedText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "失败"
+	case "zh-tw":
+		return "失敗"
+	case "ja":
+		return "失敗"
+	case "es":
+		return "Fallido"
+	default:
+		return "Failed"
+	}
+}
+
+func discordProgressCompletedFooter(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "本进度卡已停止更新，完整答复见下一条消息。"
+	case "zh-tw":
+		return "本進度卡已停止更新，完整答覆見下一條訊息。"
+	case "ja":
+		return "この進捗カードの更新は終了しました。完全な回答は次のメッセージにあります。"
+	case "es":
+		return "Esta tarjeta de progreso ya no se actualiza. La respuesta completa está en el siguiente mensaje."
+	default:
+		return "This progress card is no longer updating. Full response is in the next message."
+	}
+}
+
+func discordProgressSilentFooter(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "本轮不需要回复，没有下一条消息。"
+	case "zh-tw":
+		return "本輪不需要回覆，沒有下一條訊息。"
+	case "ja":
+		return "このターンは返信不要のため、次のメッセージはありません。"
+	case "es":
+		return "Este turno no necesitaba respuesta; no hay siguiente mensaje."
+	default:
+		return "No reply was needed this turn; there is no next message."
+	}
+}
+
+func discordProgressFailedFooter(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "本进度卡已停止更新（失败），请查看下一条消息中的错误详情。"
+	case "zh-tw":
+		return "本進度卡已停止更新（失敗），請查看下一條訊息中的錯誤詳情。"
+	case "ja":
+		return "この進捗カードは失敗で停止しました。詳細は次のメッセージを確認してください。"
+	case "es":
+		return "Esta tarjeta de progreso se detuvo por error. Consulta el siguiente mensaje para ver los detalles."
+	default:
+		return "This progress card has stopped (failed). See the next message for details."
+	}
+}
+
+func discordProgressLatestOnlyText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "仅显示最近更新。"
+	case "zh-tw":
+		return "僅顯示最近更新。"
+	case "ja":
+		return "最新の更新のみ表示しています。"
+	case "es":
+		return "Mostrando solo las actualizaciones más recientes."
+	default:
+		return "Showing latest updates only."
+	}
+}
+
+func discordProgressNoOutputText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "无输出"
+	case "zh-tw":
+		return "無輸出"
+	case "ja":
+		return "出力なし"
+	case "es":
+		return "Sin salida"
+	default:
+		return "No output"
+	}
+}
+
+func discordProgressToolLabel(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "工具"
+	case "zh-tw":
+		return "工具"
+	case "ja":
+		return "ツール"
+	case "es":
+		return "Herramienta"
+	default:
+		return "Tool"
+	}
+}
+
+func discordProgressOKText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "成功"
+	case "zh-tw":
+		return "成功"
+	case "ja":
+		return "成功"
+	case "es":
+		return "ok"
+	default:
+		return "ok"
+	}
+}
+
+func discordProgressStatusText(item model.ProgressCardEntry, lang string) string {
+	status := strings.ToLower(strings.TrimSpace(item.Status))
+	switch status {
+	case "completed", "complete", "success", "succeeded", "ok":
+		if status == "completed" || status == "complete" {
+			return strings.ToLower(discordProgressCompletedText(lang))
+		}
+		return discordProgressOKText(lang)
+	case "failed", "failure", "error":
+		return strings.ToLower(discordProgressFailedText(lang))
+	}
+	if item.Success != nil {
+		if *item.Success {
+			return discordProgressOKText(lang)
+		}
+		return strings.ToLower(discordProgressFailedText(lang))
+	}
+	return strings.TrimSpace(item.Status)
+}
+
+func normalizeDiscordProgressLang(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch {
+	case l == "zh-tw" || l == "zh-hk":
+		return "zh-tw"
+	case strings.HasPrefix(l, "zh"):
+		return "zh"
+	case strings.HasPrefix(l, "ja"):
+		return "ja"
+	case strings.HasPrefix(l, "es"):
+		return "es"
+	default:
+		return "en"
+	}
+}
+
+func compactDiscordProgressText(s string) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\r\n", "\n")
+	s = strings.ReplaceAll(s, "\r", "\n")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+func trimDiscordRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	rs := []rune(s)
+	if maxRunes == 1 {
+		return string(rs[:1])
+	}
+	return string(rs[:maxRunes-1]) + "…"
+}
+
+// buildDiscordProgressBarLine renders the maomao one-line card: "第 12 步 · 3分20秒 · 🔧 Bash — …".
+// The card is edited in place, so it reads like a progress bar instead of a growing log.
+func buildDiscordProgressBarLine(payload *core.ProgressCardPayload, items []model.ProgressCardEntry) string {
+	zh := normalizeDiscordProgressLang(payload.Lang) == "zh"
+	sec := payload.ElapsedSec
+	var head string
+	if zh {
+		head = fmt.Sprintf("第 %d 步 · ", payload.Steps)
+		if sec >= 60 {
+			head += fmt.Sprintf("%d分%02d秒", sec/60, sec%60)
+		} else {
+			head += fmt.Sprintf("%d秒", sec)
+		}
+	} else {
+		head = fmt.Sprintf("step %d · %dm%02ds", payload.Steps, sec/60, sec%60)
+	}
+	if payload.State == core.ProgressCardStateRunning && len(items) > 0 {
+		if line := buildDiscordProgressLine(items[len(items)-1], payload.Lang); line != "" {
+			return trimDiscordRunes(head+" · "+line, maxDiscordProgressLineLen+40)
+		}
+	}
+	return head
+}
+
+// subTaskTableRender is the 细节/简略 renderer of a sub-agent table message.
+func subTaskTableRender(content string) (cardRender, bool) {
+	table, ok := core.ParseSubTaskTablePayload(content)
+	if !ok {
+		return cardRender{}, false
+	}
+	return cardRender{lang: table.Lang, src: cardSource{Kind: cardKindTable, Content: content, Lang: table.Lang}, embeds: func(v cardView) []*discordgo.MessageEmbed {
+		return []*discordgo.MessageEmbed{buildDiscordSubTaskEmbedView(table, v)}
+	}}, true
+}
+
+func discordProgressAbortedText(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "已打断"
+	case "zh-tw":
+		return "已打斷"
+	case "ja":
+		return "中断"
+	case "es":
+		return "Interrumpido"
+	default:
+		return "Interrupted"
+	}
+}
+
+func discordProgressAbortedFooter(lang string) string {
+	switch normalizeDiscordProgressLang(lang) {
+	case "zh":
+		return "这一轮被打断，进度卡已停止更新。"
+	case "zh-tw":
+		return "這一輪被打斷，進度卡已停止更新。"
+	case "ja":
+		return "このターンは中断され、進捗カードの更新は終了しました。"
+	case "es":
+		return "Este turno fue interrumpido; la tarjeta de progreso ya no se actualiza."
+	default:
+		return "This turn was interrupted; the progress card is no longer updating."
+	}
+}

@@ -1,0 +1,1106 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestCronStore_MuteToggle(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := &CronJob{
+		ID:         "test1",
+		Project:    "proj",
+		SessionKey: "test:ch1",
+		CronExpr:   "0 6 * * *",
+		Prompt:     "hello",
+		Enabled:    true,
+		CreatedAt:  time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	if store.Get("test1").Mute {
+		t.Error("new job should not be muted")
+	}
+
+	if !store.SetMute("test1", true) {
+		t.Error("SetMute should return true for existing job")
+	}
+	if !store.Get("test1").Mute {
+		t.Error("job should be muted after SetMute(true)")
+	}
+
+	newState, ok := store.ToggleMute("test1")
+	if !ok {
+		t.Error("ToggleMute should return ok=true for existing job")
+	}
+	if newState {
+		t.Error("ToggleMute should have toggled mute to false")
+	}
+
+	newState, ok = store.ToggleMute("test1")
+	if !ok || !newState {
+		t.Error("ToggleMute should toggle back to true")
+	}
+
+	if store.SetMute("nonexistent", true) {
+		t.Error("SetMute should return false for nonexistent job")
+	}
+	_, ok = store.ToggleMute("nonexistent")
+	if ok {
+		t.Error("ToggleMute should return ok=false for nonexistent job")
+	}
+}
+
+func TestCronScheduler_SkipsJobDuringQuotaCooldown(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	job := &CronJob{
+		ID: "cooldown", Project: "test", SessionKey: "test:channel",
+		CronExpr: "* * * * *", Prompt: "hello", Enabled: true, CreatedAt: time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	platform := &stubPlatformEngine{n: "test"}
+	engine := NewEngine("test", &stubAgent{}, []Platform{platform}, "", LangEnglish)
+	engine.quotaCoolingUntil("RESOURCE_EXHAUSTED quota reached. Resets in 1h")
+	scheduler := NewCronScheduler(store)
+	scheduler.RegisterEngine("test", engine)
+
+	scheduler.runJob(job, false)
+
+	if got := store.Get(job.ID); !got.LastRun.IsZero() {
+		t.Fatalf("LastRun = %s, want unset while cooldown skips job", got.LastRun)
+	}
+	if sent := platform.getSent(); len(sent) != 0 {
+		t.Fatalf("cron sent messages during cooldown: %v", sent)
+	}
+}
+
+func TestCronStore_MutePersistence(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := &CronJob{
+		ID: "persist1", Project: "proj", SessionKey: "test:ch1",
+		CronExpr: "0 6 * * *", Prompt: "hello", Enabled: true, CreatedAt: time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	if !store.SetMute("persist1", true) {
+		t.Fatal("SetMute should return true")
+	}
+
+	store2, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := store2.Get("persist1")
+	if j == nil {
+		t.Fatal("job not found after reload")
+	}
+	if !j.Mute {
+		t.Error("mute flag should persist after reload")
+	}
+}
+
+func TestMutePlatform_DiscardMessages(t *testing.T) {
+	inner := &stubPlatformEngine{n: "test"}
+	mp := &mutePlatform{inner}
+
+	if err := mp.Reply(context.Background(), "ctx", "hello"); err != nil {
+		t.Errorf("Reply should return nil, got %v", err)
+	}
+	if err := mp.Send(context.Background(), "key", "world"); err != nil {
+		t.Errorf("Send should return nil, got %v", err)
+	}
+
+	if len(inner.getSent()) != 0 {
+		t.Errorf("mutePlatform should discard messages, got %v", inner.getSent())
+	}
+
+	if mp.Name() != "test" {
+		t.Errorf("mutePlatform should delegate Name(), got %q", mp.Name())
+	}
+}
+
+func TestCronExprToHuman_BasicCases(t *testing.T) {
+	tests := []struct {
+		expr string
+		lang Language
+		want string
+	}{
+		{"0 6 * * *", LangEnglish, "Daily at 06:00"},
+		{"0 6 * * *", LangChinese, "每天 06:00"},
+		{"30 14 * * 1", LangEnglish, "Every Monday at 14:30"},
+		// Step expressions
+		{"*/5 * * * *", LangEnglish, "Every 5 min"},
+		{"*/5 * * * *", LangChinese, "每5分钟"},
+		{"*/30 * * * *", LangChinese, "每30分钟"},
+		{"*/15 * * * *", LangJapanese, "15分ごと"},
+		{"0 */2 * * *", LangEnglish, "Every 2 h (:00)"},
+		{"0 */2 * * *", LangChinese, "每2小时 (:00)"},
+		{"30 */6 * * *", LangEnglish, "Every 6 h (:30)"},
+		// Regular cases still work
+		{"0 0 1 * *", LangEnglish, "Monthly, day 1, 00:00"},
+		{"0 0 1 * *", LangChinese, "每月1日 00:00"},
+	}
+	for _, tt := range tests {
+		got := CronExprToHuman(tt.expr, tt.lang)
+		if got != tt.want {
+			t.Errorf("CronExprToHuman(%q, %v) = %q, want %q", tt.expr, tt.lang, got, tt.want)
+		}
+	}
+}
+
+func TestRenderCronCard_WithButtons(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Add(&CronJob{
+		ID: "j1", Project: "test", SessionKey: "test:ch1",
+		CronExpr: "0 6 * * *", Prompt: "daily task", Enabled: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Add(&CronJob{
+		ID: "j2", Project: "test", SessionKey: "test:ch1",
+		CronExpr: "0 12 * * *", Prompt: "noon task", Enabled: false, Mute: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	scheduler := NewCronScheduler(store)
+	e.cronScheduler = scheduler
+
+	card := e.renderCronCard("test:ch1", "")
+	if card == nil {
+		t.Fatal("card should not be nil")
+	}
+
+	hasButtons := card.HasButtons()
+	if !hasButtons {
+		t.Error("card should have interactive buttons")
+	}
+
+	allBtns := card.CollectButtons()
+	var allValues []string
+	for _, row := range allBtns {
+		for _, btn := range row {
+			allValues = append(allValues, btn.Data)
+		}
+	}
+
+	found := map[string]bool{
+		"disable j1": false,
+		"enable j2":  false,
+		"mute j1":    false,
+		"unmute j2":  false,
+		"delete j1":  false,
+		"delete j2":  false,
+	}
+	for _, v := range allValues {
+		for key := range found {
+			if strings.Contains(v, key) {
+				found[key] = true
+			}
+		}
+	}
+	for key, ok := range found {
+		if !ok {
+			t.Errorf("expected button containing %q not found in card buttons: %v", key, allValues)
+		}
+	}
+
+	text := card.RenderText()
+	if !strings.Contains(text, "[mute]") {
+		t.Error("muted job should show [mute] tag in card text")
+	}
+}
+
+func TestRenderCronCard_HasHint(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Add(&CronJob{
+		ID: "h1", Project: "test", SessionKey: "test:ch1",
+		CronExpr: "0 6 * * *", Prompt: "task", Enabled: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	scheduler := NewCronScheduler(store)
+	e.cronScheduler = scheduler
+
+	card := e.renderCronCard("test:ch1", "")
+	text := card.RenderText()
+	if !strings.Contains(text, "/cron add") || !strings.Contains(text, "/cron mute") {
+		t.Errorf("card should contain command hints, got:\n%s", text)
+	}
+}
+
+func TestExecuteCardAction_CronActions(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Add(&CronJob{
+		ID: "act1", Project: "test", SessionKey: "test:ch1",
+		CronExpr: "0 6 * * *", Prompt: "task", Enabled: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	scheduler := NewCronScheduler(store)
+	e.cronScheduler = scheduler
+	scheduler.RegisterEngine("test", e)
+	if err := scheduler.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer scheduler.Stop()
+
+	e.executeCardAction("/cron", "disable act1", "test:ch1")
+	j := store.Get("act1")
+	if j.Enabled {
+		t.Error("job should be disabled after card action")
+	}
+
+	e.executeCardAction("/cron", "enable act1", "test:ch1")
+	j = store.Get("act1")
+	if !j.Enabled {
+		t.Error("job should be re-enabled after card action")
+	}
+
+	e.executeCardAction("/cron", "mute act1", "test:ch1")
+	j = store.Get("act1")
+	if !j.Mute {
+		t.Error("job should be muted after card action")
+	}
+
+	e.executeCardAction("/cron", "unmute act1", "test:ch1")
+	j = store.Get("act1")
+	if j.Mute {
+		t.Error("job should be unmuted after card action")
+	}
+
+	e.executeCardAction("/cron", "delete act1", "test:ch1")
+	if store.Get("act1") != nil {
+		t.Error("job should be deleted after card action")
+	}
+}
+
+func TestCmdCronMute_TextCommand(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Add(&CronJob{
+		ID: "txt1", Project: "test", SessionKey: "test:ch1",
+		CronExpr: "0 6 * * *", Prompt: "task", Enabled: true,
+		CreatedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	scheduler := NewCronScheduler(store)
+	e.cronScheduler = scheduler
+
+	msg := &Message{SessionKey: "test:ch1", UserID: "u1", ReplyCtx: "ctx"}
+
+	e.cmdCronMute(p, msg, []string{"txt1"}, true)
+	if !store.Get("txt1").Mute {
+		t.Error("job should be muted via text command")
+	}
+	sent := p.getSent()
+	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "🔇") {
+		t.Errorf("should reply with muted confirmation, got: %v", sent)
+	}
+
+	e.cmdCronMute(p, msg, []string{"txt1"}, false)
+	if store.Get("txt1").Mute {
+		t.Error("job should be unmuted via text command")
+	}
+	sent = p.getSent()
+	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "🔔") {
+		t.Errorf("should reply with unmuted confirmation, got: %v", sent)
+	}
+
+	e.cmdCronMute(p, msg, []string{"nonexistent"}, true)
+	sent = p.getSent()
+	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "not found") {
+		t.Errorf("should reply with not found for bad id, got: %v", sent)
+	}
+}
+
+func TestCronStore_JobsPath(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := filepath.Join(dir, "crons", "jobs.json")
+	if store.path != expected {
+		t.Errorf("store path = %q, want %q", store.path, expected)
+	}
+}
+
+func TestCronScheduler_RunJobNow_DisabledJobStillRuns(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+	t.Cleanup(scheduler.Stop) // #154: no cron writes after the test returns
+
+	platform := &stubCronReplyTargetPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "discord"},
+	}
+	agentSession := newResultAgentSession("manual run complete")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+	e.cronScheduler = scheduler
+	scheduler.RegisterEngine("test", e)
+
+	job := &CronJob{
+		ID:          "manual1",
+		Project:     "test",
+		SessionKey:  "discord:channel-1:user-1",
+		CronExpr:    "0 6 * * *",
+		Prompt:      "summarize activity",
+		Description: "Disabled daily summary",
+		Enabled:     false,
+		CreatedAt:   time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := scheduler.RunJobNow("manual1"); err != nil {
+		t.Fatalf("RunJobNow() error = %v", err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sent := platform.getSent()
+		if len(sent) >= 2 {
+			if sent[0] != "⏰ Disabled daily summary" {
+				t.Fatalf("sent[0] = %q, want cron start notice", sent[0])
+			}
+			if sent[1] != "manual run complete" {
+				t.Fatalf("sent[1] = %q, want final result", sent[1])
+			}
+			found, lastRunSet, lastErr := cronJobRunStatus(store, "manual1")
+			if !found {
+				t.Fatal("expected stored job")
+			}
+			if !lastRunSet {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			if lastErr != "" {
+				t.Fatalf("LastError = %q, want empty", lastErr)
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("timed out waiting for manual run messages, sent=%v", platform.getSent())
+}
+
+func TestCronScheduler_RunJobNow_NotFound(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+
+	err = scheduler.RunJobNow("missing")
+	if err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("RunJobNow() error = %v, want not found", err)
+	}
+}
+
+func TestCronScheduler_SkipsStoppedProjectAndResumesOnRegistration(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+	t.Cleanup(scheduler.Stop)
+
+	platform := &stubCronReplyTargetPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "discord"},
+	}
+	agent := &resultAgent{session: newResultAgentSession("scheduled result")}
+	engine := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	t.Cleanup(engine.cancel)
+	engine.cronScheduler = scheduler
+	scheduler.RegisterEngine("test", engine)
+	scheduler.RegisterEngine("other", engine)
+
+	lastRun := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	job := &CronJob{
+		ID:          "scheduled",
+		Project:     "test",
+		SessionKey:  "discord:channel-1:user-1",
+		CronExpr:    "0 6 * * *",
+		Prompt:      "summarize activity",
+		Description: "Daily summary",
+		Enabled:     true,
+		LastRun:     lastRun,
+		LastError:   "previous execution failed",
+	}
+	if err := scheduler.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+
+	scheduler.UnregisterEngine("test")
+	scheduler.executeJob(job.ID)
+	skipped := store.Get(job.ID)
+	if !skipped.Enabled || !skipped.LastRun.Equal(lastRun) || skipped.LastError != "previous execution failed" {
+		t.Fatalf("skipped job changed state: enabled=%t, last run=%v, last error=%q",
+			skipped.Enabled, skipped.LastRun, skipped.LastError)
+	}
+	if sent := platform.getSent(); len(sent) != 0 {
+		t.Fatalf("skipped job sent messages: %v", sent)
+	}
+
+	scheduler.RegisterEngine("test", engine)
+	scheduler.executeJob(job.ID)
+	resumed := store.Get(job.ID)
+	if !resumed.LastRun.After(lastRun) || resumed.LastError != "" {
+		t.Fatalf("job did not resume: last run=%v, last error=%q", resumed.LastRun, resumed.LastError)
+	}
+	if sent := platform.getSent(); len(sent) != 2 || sent[1] != "scheduled result" {
+		t.Fatalf("resumed job sent %v, want a start notice and its result", sent)
+	}
+}
+
+func TestCronScheduler_RunJobNow_ProjectMissingFailsSynchronously(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+
+	job := &CronJob{
+		ID:         "missing-project",
+		Project:    "ghost",
+		SessionKey: "discord:channel-1:user-1",
+		CronExpr:   "0 6 * * *",
+		Prompt:     "hello",
+		Enabled:    true,
+		CreatedAt:  time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	err = scheduler.RunJobNow("missing-project")
+	if err == nil || !errors.Is(err, ErrCronProjectNotFound) || !strings.Contains(err.Error(), `"ghost"`) {
+		t.Fatalf("RunJobNow() error = %v, want missing project", err)
+	}
+}
+
+func TestCronScheduler_RunJobNow_UsesSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+	t.Cleanup(scheduler.Stop) // #154: no cron writes after the test returns
+
+	platform := &stubCronReplyTargetPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "discord"},
+	}
+	agentSession := newResultAgentSession("snapshot complete")
+	agent := &resultAgent{session: agentSession}
+
+	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
+	defer e.cancel()
+	e.cronScheduler = scheduler
+	scheduler.RegisterEngine("test", e)
+
+	job := &CronJob{
+		ID:          "snapshot1",
+		Project:     "test",
+		SessionKey:  "discord:channel-1:user-1",
+		CronExpr:    "0 6 * * *",
+		Prompt:      "original prompt",
+		Description: "Original description",
+		Enabled:     true,
+		CreatedAt:   time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := scheduler.RunJobNow("snapshot1"); err != nil {
+		t.Fatalf("RunJobNow() error = %v", err)
+	}
+	if !store.Update("snapshot1", "prompt", "mutated prompt") {
+		t.Fatal("Update(prompt) returned false")
+	}
+	if !store.Update("snapshot1", "description", "Mutated description") {
+		t.Fatal("Update(description) returned false")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		sent := platform.getSent()
+		if len(sent) >= 2 {
+			if sent[0] != "⏰ Original description" {
+				t.Fatalf("sent[0] = %q, want original description", sent[0])
+			}
+			if len(agentSession.sentPrompts) != 1 || !strings.Contains(agentSession.sentPrompts[0], "original prompt") {
+				t.Fatalf("agent prompts = %#v, want original prompt", agentSession.sentPrompts)
+			}
+			if strings.Contains(agentSession.sentPrompts[0], "mutated prompt") {
+				t.Fatalf("agent prompt used mutated value: %#v", agentSession.sentPrompts)
+			}
+			found, lastRunSet, _ := cronJobRunStatus(store, "snapshot1")
+			if !found {
+				t.Fatal("expected stored job")
+			}
+			if !lastRunSet {
+				time.Sleep(10 * time.Millisecond)
+				continue
+			}
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	t.Fatalf("timed out waiting for snapshot run, sent=%v", platform.getSent())
+}
+
+func cronJobRunStatus(store *CronStore, id string) (found bool, lastRunSet bool, lastErr string) {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, job := range store.jobs {
+		if job.ID == id {
+			return true, !job.LastRun.IsZero(), job.LastError
+		}
+	}
+	return false, false, ""
+}
+
+func TestCronJob_ExecutionTimeout(t *testing.T) {
+	j := &CronJob{}
+	if got := j.ExecutionTimeout(); got != defaultCronJobTimeout {
+		t.Errorf("nil TimeoutMins: got %v, want %v", got, defaultCronJobTimeout)
+	}
+	zero := 0
+	j.TimeoutMins = &zero
+	if got := j.ExecutionTimeout(); got != 0 {
+		t.Errorf("TimeoutMins=0: got %v, want 0", got)
+	}
+	five := 5
+	j.TimeoutMins = &five
+	if got := j.ExecutionTimeout(); got != 5*time.Minute {
+		t.Errorf("TimeoutMins=5: got %v", got)
+	}
+}
+
+func TestCronScheduler_AddJob_InvalidSessionMode(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	err = cs.AddJob(&CronJob{
+		ID: "x1", Project: "p", SessionKey: "test:1:1",
+		CronExpr: "0 6 * * *", Prompt: "hi", SessionMode: "bogus",
+	})
+	if err == nil {
+		t.Fatal("expected error for invalid session_mode")
+	}
+}
+
+func TestCronJob_UsesNewSessionPerRun(t *testing.T) {
+	for _, mode := range []string{"new_per_run", "new-per-run", "NEW_PER_RUN"} {
+		j := &CronJob{SessionMode: mode}
+		if !j.UsesNewSessionPerRun() {
+			t.Errorf("UsesNewSessionPerRun(%q) = false", mode)
+		}
+	}
+	j := &CronJob{SessionMode: "reuse"}
+	if j.UsesNewSessionPerRun() {
+		t.Error("reuse should not use new session per run")
+	}
+}
+
+func TestCronJob_JSONLegacyUnmarshal(t *testing.T) {
+	raw := `{"id":"1","project":"p","session_key":"t:1:1","cron_expr":"0 6 * * *","prompt":"x","enabled":true}`
+	var j CronJob
+	if err := json.Unmarshal([]byte(raw), &j); err != nil {
+		t.Fatal(err)
+	}
+	if j.SessionMode != "" {
+		t.Errorf("legacy JSON: SessionMode = %q, want empty", j.SessionMode)
+	}
+	if j.TimeoutMins != nil {
+		t.Errorf("legacy JSON: TimeoutMins = %v, want nil", j.TimeoutMins)
+	}
+}
+
+func TestCronScheduler_AddJob_NegativeTimeoutMins(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	n := -1
+	err = cs.AddJob(&CronJob{
+		ID: "t1", Project: "p", SessionKey: "test:1:1",
+		CronExpr: "0 6 * * *", Prompt: "hi", TimeoutMins: &n,
+	})
+	if err == nil {
+		t.Fatal("expected error for negative timeout_mins")
+	}
+}
+
+// TestCronScheduler_AddJob_EmptySessionKey verifies that AddJob refuses to
+// persist a job without a session_key. Without this guard, ExecuteCronJob
+// later fails at fire-time with `platform "" not found for session ""`,
+// leaving an unrunnable job lingering in the store.
+func TestCronScheduler_AddJob_EmptySessionKey(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		sessionKey string
+	}{
+		{"empty", ""},
+		{"whitespace", "   "},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewCronStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cs := NewCronScheduler(store)
+			err = cs.AddJob(&CronJob{
+				ID: "j1", Project: "p", SessionKey: tt.sessionKey,
+				CronExpr: "0 6 * * *", Prompt: "hi",
+			})
+			if err == nil {
+				t.Fatalf("expected error for empty session_key, got nil")
+			}
+			if !strings.Contains(err.Error(), "session_key") {
+				t.Errorf("error %q should mention session_key", err.Error())
+			}
+			if jobs := store.List(); len(jobs) != 0 {
+				t.Errorf("store should be empty after rejected AddJob, got %d job(s)", len(jobs))
+			}
+		})
+	}
+}
+
+func TestCronScheduler_AddJob_NormalizesSessionMode(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := &CronJob{
+		ID: "n1", Project: "p", SessionKey: "test:1:1",
+		CronExpr: "0 6 * * *", Prompt: "hi", SessionMode: "new-per-run",
+	}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if job.SessionMode != "new_per_run" {
+		t.Errorf("SessionMode = %q, want new_per_run", job.SessionMode)
+	}
+}
+
+func TestCronScheduler_UsesNewSession_GlobalDefault(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+
+	// Test 1: global default is "new_per_run", job has no session_mode set
+	cs.SetDefaultSessionMode("new_per_run")
+	job := &CronJob{SessionMode: ""}
+	if !cs.UsesNewSession(job) {
+		t.Error("global new_per_run + job empty: expected UsesNewSession=true")
+	}
+
+	// Test 2: per-job "reuse" overrides global "new_per_run"
+	job.SessionMode = "reuse"
+	if cs.UsesNewSession(job) {
+		t.Error("global new_per_run + job reuse: expected UsesNewSession=false")
+	}
+
+	// Test 3: per-job "new_per_run" overrides global default (reuse)
+	cs.SetDefaultSessionMode("")
+	job.SessionMode = "new_per_run"
+	if !cs.UsesNewSession(job) {
+		t.Error("global reuse + job new_per_run: expected UsesNewSession=true")
+	}
+
+	// Test 4: both global and job are default (reuse)
+	job.SessionMode = ""
+	if cs.UsesNewSession(job) {
+		t.Error("global reuse + job empty: expected UsesNewSession=false")
+	}
+}
+
+func TestCronStore_MarkRun(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	job := &CronJob{
+		ID:         "markrun-test",
+		Project:    "proj",
+		SessionKey: "test:ch1",
+		CronExpr:   "0 6 * * *",
+		Prompt:     "hello",
+		Enabled:    true,
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+
+	// MarkRun should update LastRun
+	before := time.Now()
+	store.MarkRun("markrun-test", nil)
+	after := time.Now()
+
+	updated := store.Get("markrun-test")
+	if updated.LastRun.IsZero() {
+		t.Error("LastRun should be set after MarkRun")
+	}
+	if updated.LastRun.Before(before) || updated.LastRun.After(after) {
+		t.Error("LastRun should be between before and after MarkRun call")
+	}
+}
+
+func TestCronStore_ListByProject(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Add jobs for different projects
+	jobs := []*CronJob{
+		{ID: "j1", Project: "proj1", SessionKey: "s1", CronExpr: "0 6 * * *", Prompt: "p1"},
+		{ID: "j2", Project: "proj1", SessionKey: "s2", CronExpr: "0 7 * * *", Prompt: "p2"},
+		{ID: "j3", Project: "proj2", SessionKey: "s3", CronExpr: "0 8 * * *", Prompt: "p3"},
+	}
+	for _, j := range jobs {
+		j.Enabled = true
+		if err := store.Add(j); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	list := store.ListByProject("proj1")
+	if len(list) != 2 {
+		t.Errorf("ListByProject(proj1) = %d jobs, want 2", len(list))
+	}
+
+	list2 := store.ListByProject("proj2")
+	if len(list2) != 1 {
+		t.Errorf("ListByProject(proj2) = %d jobs, want 1", len(list2))
+	}
+
+	list3 := store.ListByProject("nonexistent")
+	if len(list3) != 0 {
+		t.Errorf("ListByProject(nonexistent) = %d jobs, want 0", len(list3))
+	}
+}
+
+// TestCronScheduler_UpdateJob_EnabledNonBoolPreservesSchedule verifies that
+// passing a non-bool value for the "enabled" field is rejected up-front and
+// does NOT silently leave the scheduled cron entry removed. Before this fix,
+// UpdateJob removed the entry before delegating to store.Update, so a type
+// mismatch left the job marked Enabled but with no scheduled tick — the only
+// recovery was a daemon restart.
+func TestCronScheduler_UpdateJob_EnabledNonBoolPreservesSchedule(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+
+	job := &CronJob{
+		ID: "e1", Project: "p", SessionKey: "test:1:1",
+		CronExpr: "0 6 * * *", Prompt: "hi", Enabled: true,
+	}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+
+	cs.mu.RLock()
+	_, scheduledBefore := cs.entries[job.ID]
+	cs.mu.RUnlock()
+	if !scheduledBefore {
+		t.Fatal("precondition: enabled job should be scheduled after AddJob")
+	}
+
+	// String "true" instead of bool true — what a misbehaving HTTP/management
+	// API client could send.
+	if err := cs.UpdateJob(job.ID, "enabled", "true"); err == nil {
+		t.Fatal("UpdateJob with non-bool enabled value should return an error")
+	}
+
+	cs.mu.RLock()
+	_, scheduledAfter := cs.entries[job.ID]
+	cs.mu.RUnlock()
+	if !scheduledAfter {
+		t.Fatal("schedule was removed even though update failed; job will never fire again")
+	}
+
+	stored := store.Get(job.ID)
+	if stored == nil || !stored.Enabled {
+		t.Fatalf("stored job state should be unchanged on validation error, got %+v", stored)
+	}
+}
+
+// timeout_mins=0 means "no limit": the exec context must not get a deadline
+// (regression: it used to fall back to 60s and kill long jobs like the dinner script).
+func TestScheduledShellContext_NoLimitHasNoDeadline(t *testing.T) {
+	zero := 0
+	cron := &CronJob{TimeoutMins: &zero}
+	timer := &TimerJob{TimeoutMins: &zero}
+	for name, timeout := range map[string]time.Duration{
+		"cron":  cron.ExecutionTimeout(),
+		"timer": timer.ExecutionTimeout(),
+	} {
+		ctx, cancel := scheduledShellContext(context.Background(), timeout)
+		if dl, ok := ctx.Deadline(); ok {
+			t.Errorf("%s timeout_mins=0: got deadline in %v, want none", name, time.Until(dl).Round(time.Second))
+		}
+		cancel()
+		if ctx.Err() == nil {
+			t.Errorf("%s: cancel did not cancel the context", name)
+		}
+	}
+}
+
+func TestScheduledShellContext_KeepsConfiguredAndDefaultTimeouts(t *testing.T) {
+	five := 5
+	cases := map[string]time.Duration{
+		"nil (default 30m)": (&CronJob{}).ExecutionTimeout(),
+		"5 minutes":         (&CronJob{TimeoutMins: &five}).ExecutionTimeout(),
+	}
+	want := map[string]time.Duration{"nil (default 30m)": 30 * time.Minute, "5 minutes": 5 * time.Minute}
+	for name, timeout := range cases {
+		ctx, cancel := scheduledShellContext(context.Background(), timeout)
+		dl, ok := ctx.Deadline()
+		cancel()
+		if !ok {
+			t.Fatalf("%s: no deadline", name)
+		}
+		got := time.Until(dl)
+		if got > want[name] || got < want[name]-time.Minute {
+			t.Errorf("%s: deadline in %v, want ~%v", name, got, want[name])
+		}
+	}
+}
+
+// blockingAgentSession holds the cron run inside the agent until release is closed.
+type blockingAgentSession struct {
+	events  chan Event
+	sent    chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func newBlockingAgentSession() *blockingAgentSession {
+	return &blockingAgentSession{
+		events:  make(chan Event, 1),
+		sent:    make(chan struct{}),
+		release: make(chan struct{}),
+	}
+}
+
+func (s *blockingAgentSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.once.Do(func() {
+		close(s.sent)
+		go func() {
+			<-s.release
+			s.events <- Event{Type: EventResult, Content: "released", Done: true}
+		}()
+	})
+	return nil
+}
+func (s *blockingAgentSession) RespondPermission(string, PermissionResult) error { return nil }
+func (s *blockingAgentSession) Events() <-chan Event                             { return s.events }
+func (s *blockingAgentSession) CurrentSessionID() string                         { return "blocking-session" }
+func (s *blockingAgentSession) Alive() bool                                      { return true }
+func (s *blockingAgentSession) Close() error                                     { return nil }
+
+func newManualRunScheduler(t *testing.T, dir string, session AgentSession) (*CronScheduler, *CronStore, *stubCronReplyTargetPlatform) {
+	t.Helper()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler := NewCronScheduler(store)
+	platform := &stubCronReplyTargetPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "discord"},
+	}
+	e := NewEngine("test", &resultAgent{session: session}, []Platform{platform}, "", LangEnglish)
+	t.Cleanup(e.cancel)
+	e.cronScheduler = scheduler
+	scheduler.RegisterEngine("test", e)
+	job := &CronJob{
+		ID:         "inflight1",
+		Project:    "test",
+		SessionKey: "discord:channel-1:user-1",
+		CronExpr:   "0 6 * * *",
+		Prompt:     "hello",
+		Enabled:    false,
+		CreatedAt:  time.Now(),
+	}
+	if err := store.Add(job); err != nil {
+		t.Fatal(err)
+	}
+	return scheduler, store, platform
+}
+
+// Issue #154: a manual run persisted its result (crons/.tmp-* then jobs.json)
+// after the caller had already seen the reply and stopped the scheduler, racing
+// with removal of the data directory. After Stop returns nothing may write there.
+func TestCronScheduler_StopWaitsForManualRunPersistence(t *testing.T) {
+	dir, err := os.MkdirTemp("", "cron-stop-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheduler, _, platform := newManualRunScheduler(t, dir, newResultAgentSession("done"))
+
+	if err := scheduler.RunJobNow("inflight1"); err != nil {
+		t.Fatalf("RunJobNow() error = %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(platform.getSent()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for run output, sent=%v", platform.getSent())
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	scheduler.Stop()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("RemoveAll after Stop: %v", err)
+	}
+}
+
+// Stop must not wait for a long agent turn, and must not let that turn record a
+// result afterwards; runs requested after Stop are refused.
+func TestCronScheduler_StopAbandonsBlockedManualRun(t *testing.T) {
+	session := newBlockingAgentSession()
+	scheduler, store, platform := newManualRunScheduler(t, t.TempDir(), session)
+
+	if err := scheduler.RunJobNow("inflight1"); err != nil {
+		t.Fatalf("RunJobNow() error = %v", err)
+	}
+	select {
+	case <-session.sent:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for agent Send")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		scheduler.Stop()
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop blocked on an in-flight agent turn")
+	}
+
+	if err := scheduler.RunJobNow("inflight1"); !errors.Is(err, ErrCronSchedulerStopped) {
+		t.Fatalf("RunJobNow after Stop error = %v, want ErrCronSchedulerStopped", err)
+	}
+
+	close(session.release)
+	deadline := time.Now().Add(2 * time.Second)
+	for !strings.Contains(strings.Join(platform.getSent(), "\n"), "released") {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for released reply, sent=%v", platform.getSent())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if _, lastRunSet, _ := cronJobRunStatus(store, "inflight1"); lastRunSet {
+		t.Fatal("LastRun recorded after Stop returned")
+	}
+	scheduler.Stop() // idempotent
+}
+
+// A muted cron turn (the hourly "想想要不要私聊" job on the DM session) leaves *mutePlatform as
+// the session's platform; a later `bothouse send --dm` to that session must still be delivered.
+func TestSendToSession_AfterMutedCronTurnStillDelivers(t *testing.T) {
+	inner := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{inner}, "", LangEnglish)
+	e.interactiveStates["test:dm:owner"] = &interactiveState{platform: &mutePlatform{inner}, replyCtx: "rc"}
+	if err := e.SendToSessionWithOptions("test:dm:owner", "private hello", nil, nil, SendOptions{}); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+	if got := inner.getSent(); len(got) != 1 || got[0] != "private hello" {
+		t.Fatalf("explicit send after a muted cron turn was dropped: %v", got)
+	}
+}

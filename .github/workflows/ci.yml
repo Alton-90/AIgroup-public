@@ -1,0 +1,675 @@
+name: CoNest checks
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Python steps and Go tests run scripts inside the source tree; a __pycache__ left under an embedded
+# directory (bridge/contrib/lead/*) breaks the next go build/vet/test in the same job.
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+concurrency:
+  group: conest-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      go: ${{ steps.paths.outputs.go }}
+      dsh: ${{ steps.paths.outputs.dsh }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+    steps:
+      # Run candidate policy tests with read-only permissions on hosted runners.
+      # The decision below reads policy separately from the immutable PR base.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: github.event_name == 'pull_request'
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: .policy
+          persist-credentials: false
+      - run: node --test .github/ci/*.test.cjs
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        id: paths
+        with:
+          script: |
+            // Read the single classifier from the immutable PR base. On initial
+            // adoption the base has no classifier, so run everything.
+            const full = () => ({ go: true, dsh: true, docs_only: false });
+            let classify = full;
+            if (context.eventName === 'pull_request') {
+              try {
+                classify = require(`${process.env.GITHUB_WORKSPACE}/.policy/.github/ci/classify.cjs`).classify;
+              } catch (error) {
+                if (error.code !== 'MODULE_NOT_FOUND') throw error;
+                core.info('No base classifier yet; retaining full coverage');
+              }
+            }
+            let paths = [];
+            if (context.eventName === 'pull_request') {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo, pull_number: context.issue.number, per_page: 100
+              });
+              // GitHub caps this API at 3000 files. Incomplete lists run everything.
+              if (files.length === context.payload.pull_request.changed_files) {
+                paths = files;
+              }
+            }
+            const result = classify(paths, context.eventName);
+            for (const [key, value] of Object.entries(result)) core.setOutput(key, String(value));
+            core.info(JSON.stringify(result));
+
+  # Bridge checks run on GitHub-hosted runners for both same-repo and fork PRs. The work is split into
+  # bridge-checks (Node/Python/vitest, builds, vet) and bridge-go (Go tests in parallel shards); the
+  # required check names bridge and bridge-fork are summary jobs over them.
+  bridge-checks:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    env:
+      # fail open: if the changes job failed its outputs are empty and the Go steps still run
+      RUN_GO: ${{ needs.changes.outputs.go != 'false' }}
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      # Go is set up for dsh-only PRs too: the embedded client bundle check below is a Go test.
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      # node with zlib zstd (what DSH itself needs: dsh-session-persistence-jsonl imports zstdCompress from
+      # node:zlib), so the zstd session-log tests in contrib/hooks run instead of being skipped
+      # Steps below keep going after an earlier one fails (but not when the run is cancelled), so one red
+      # test file no longer hides every later check.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: dsh/package-lock.json
+      - run: node --test ../integrations/dsh-public-output/*.test.mjs
+        if: ${{ !cancelled() }}
+      - run: node --test ../integrations/dsh-acp-subtasks/*.test.mjs
+        if: ${{ !cancelled() }}
+      # collab imports @agentclientprotocol/sdk; install from the committed lockfile like dsh/install.sh does
+      - run: npx -y pnpm@10 install --frozen-lockfile
+        if: ${{ !cancelled() }}
+        working-directory: dsh/collab
+      # bridge/core/dsh_bundle/{collab,packages} are not in git: generated from dsh/ (same script as
+      # `make dshbundle`). The bothouse-embeds test below and the Go bundle tests read the result.
+      - name: Generate the embedded DSH bundle
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: PNPM="npx -y pnpm@10.34.7" node dsh/scripts/bundle.mjs
+      - run: node --test ../dsh/collab/*.test.mjs ../dsh/packages/bothouse-embeds/*.test.mjs
+        if: ${{ !cancelled() }}
+      # #2186: the phone relay (only introduces a phone to its computer) has its own tests.
+      - run: npm ci --no-audit --no-fund && node --test test/*.test.mjs
+        if: ${{ !cancelled() }}
+        working-directory: tunnel-relay
+      - run: python3 -I contrib/lead/test_bgrun.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_hooks.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_dshlog.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_bash_guard_longwait.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_bash_guard_longfg.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_bash_guard_testpipe.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_dispatch_review_guard.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_subagent_ctx_hook.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_workflow_clis.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_codemap_inject.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_codemap_fill.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      # dsh/scripts: the web host restart writes ~/.bothouse/dsh-web.json back (a stale pid/token
+      # there is what made the panel answer 503); it runs on macOS with ps/lsof, so its own tests
+      # use a fake host and skip on runners without them.
+      - run: python3 -I ../dsh/scripts/test_reload_web.py
+        if: ${{ !cancelled() }}
+      - run: python3 -I ../.github/release-check/test_dashboard_build.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/test_rolewiki.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_claude_model.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_block_contract.py
+      - run: python3 -I contrib/wiki/llmwiki/test_consolidate_pinned.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_pending_round.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_discord_said.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_propose_review.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_propose_contract.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_provider_failure.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_deadline.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_ingest_lock.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_manual_numbers.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/wiki/llmwiki/test_forum_rules.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/hooks/test_global_hooks.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/tools/test_watchvid_adapters.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/tools/test_websearch_keenable.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/routine/test_newsdigest.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      # gate tests read config.toml with tomllib (3.11+) and skip below it; pin 3.11 here, after the steps above,
+      # so they actually run and the earlier python3 steps keep the runner's own interpreter
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+        with:
+          python-version: '3.11'
+      # Every contrib/gate/test_*.py, so a new one runs without anyone adding it here (11-30: the hand-written list
+      # had left 11 of 29 out, and 4 of those had been failing unseen). Each runs on its own with a fresh HOME;
+      # the step fails if any does, after running them all. Leave a file out only when it cannot run on this
+      # runner, and say why:
+      #   test_scorer.py  loads the local scorer (scorer.py imports mlx, Apple silicon only)
+      - name: gate tests (contrib/gate/test_*.py)
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+        run: |
+          skip=" test_scorer.py "
+          failed=""
+          for f in contrib/gate/test_*.py; do
+            name=$(basename "$f")
+            case "$skip" in *" $name "*) echo "::notice::skip $name (needs this machine, see ci.yml)"; continue ;; esac
+            echo "::group::$name"
+            if HOME=$(mktemp -d) python3 -I "$f"; then echo "::endgroup::"; else echo "::endgroup::"; echo "::error::$name failed"; failed="$failed $name"; fi
+          done
+          [ -z "$failed" ] || { echo "failed:$failed"; exit 1; }
+      - run: python3 -I -m unittest discover -s contrib/qq-gate -p 'test_*.py' -v
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: python3 -I contrib/tools/test_peek.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: |
+          python3 -I contrib/lead/test_handoff_rules.py
+          python3 -I contrib/lead/test_ref_source.py
+          python3 -I contrib/lead/test_added_judge.py
+          python3 -I contrib/lead/test_ws_forward_user_change.py
+          python3 -I contrib/lead/test_ws_forward_routing.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - run: |
+          python3 -I contrib/lead/test_ws_pass_compare.py
+          python3 -I contrib/hooks/test_delivery_check.py
+        if: ${{ !cancelled() && env.RUN_GO == 'true' }}
+      - name: Install channel test dependencies
+        if: ${{ !cancelled() }}
+        working-directory: .
+        # Keep each job's tools isolated, and install the committed dependency tree.
+        run: |
+          test_tools=$(mktemp -d "$RUNNER_TEMP/conest-vitest.XXXXXX")
+          cp dsh/package.json dsh/package-lock.json "$test_tools/"
+          npm ci --prefix "$test_tools" --no-audit --no-fund
+          echo "CONEST_VITEST=$test_tools/node_modules/.bin/vitest" >> "$GITHUB_ENV"
+      - name: Channel client regressions
+        if: ${{ !cancelled() }}
+        working-directory: .
+        run: '"$CONEST_VITEST" run --config dsh/vitest.config.mjs'
+      # A dsh-only PR skips bridge-go (go=false), but it changes what the bridge embeds: run the bundle
+      # install tests here whenever bridge-go is skipped; when it runs, its core shards already cover them.
+      - name: Embedded DSH bundle installs
+        if: ${{ !cancelled() && env.RUN_GO != 'true' }}
+        run: go test -tags no_web -count=1 -run '^(TestDSHBundle|TestExtractEmbeddedDSH)' ./core
+      # go mod verify, go build and go vet (linux, windows and darwin) run as the build-* shards of bridge-go, in
+      # parallel with the tests: here they were ~180s in series (run 41867920458).
+
+  bridge-go:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        # ./core is split in two by test name; every other package is split in two by package (run with
+        # -p 1 these took ~280s in one shard, run 41867920458). build-* hold the build and vet checks.
+        shard: [core-1, core-2, rest-1, rest-2, build-linux, build-windows, build-darwin]
+    defaults:
+      run:
+        working-directory: bridge
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      # The test shards run code that unpacks the embedded DSH plugin; it is generated, not in git.
+      # The build-* shards compile without it on purpose: a plain `go build` must keep working.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: ${{ !startsWith(matrix.shard, 'build-') }}
+        with:
+          node-version: '24'
+      - name: Generate the embedded DSH bundle
+        if: ${{ !startsWith(matrix.shard, 'build-') }}
+        working-directory: .
+        run: PNPM="npx -y pnpm@10.34.7" node dsh/scripts/bundle.mjs
+      - name: go test (${{ matrix.shard }})
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+          case "$SHARD" in
+            build-linux)
+              go mod verify
+              go build -tags no_web ./...
+              # vet was in bridge-fork; kept now that both share this job
+              go vet -tags no_web ./...
+              exit 0 ;;
+            build-windows)
+              # Windows is a supported platform (install.ps1): the code and its tests must keep compiling there.
+              GOOS=windows GOARCH=amd64 go build -tags no_web ./...
+              GOOS=windows GOARCH=amd64 go vet -tags no_web ./...
+              exit 0 ;;
+            build-darwin)
+              # macOS is a release target (release.yml darwin/arm64, darwin/amd64), but no other shard compiles
+              # *_darwin.go or //go:build darwin files, so a broken one stayed green. Cross-compiled from this Linux runner,
+              # so cgo is off; cmd/cc-connect is left out because getlantern/systray needs cgo on
+              # darwin (undefined: registerSystray), so its tray_*darwin* files are still only built by release.yml.
+              export GOOS=darwin GOARCH=arm64 CGO_ENABLED=0
+              mod=$(go list -m)
+              go build -tags no_web $(go list -tags no_web -f '{{if .GoFiles}}{{.ImportPath}}{{end}}' ./... | grep -vxF "$mod/cmd/cc-connect")
+              go vet -tags no_web $(go list -tags no_web ./... | grep -vxF "$mod/cmd/cc-connect")
+              exit 0 ;;
+          esac
+          core=$(go list -tags no_web ./core)
+          if [ "${SHARD%-*}" = rest ]; then
+            # Every non-core package goes to exactly one of the two rest shards: agent/ and cmd/ (cmd/cc-connect
+            # ~46s, agent/antigravity ~26s) to rest-1, the rest (platform/feishu ~29s, ...) to rest-2.
+            # Alternating by line put all three slow packages in one shard (run 41869251235).
+            mod=$(go list -m)
+            all=$(go list -tags no_web ./... | grep -vxF "$core")
+            if [ "$SHARD" = rest-1 ]; then
+              pkgs=$(echo "$all" | grep -E "^$mod/(agent|cmd)/" || true)
+            else
+              pkgs=$(echo "$all" | grep -vE "^$mod/(agent|cmd)/" || true)
+            fi
+            test -n "$pkgs"
+            # -p 1 also serialises compiling the test binaries (about half of the old single rest shard's
+            # ~330s, run 41860995508). Compile them in parallel first without running anything; the serial
+            # run then only links from the warm build cache. Execution stays -p 1.
+            go test -tags no_web -count=1 -c -o /dev/null $pkgs > /dev/null
+            go test -tags no_web -p 1 -count=1 $pkgs
+            exit 0
+          fi
+          # Every top-level Test/Fuzz/Example in ./core goes to exactly one of the two core shards.
+          n=${SHARD#core-}
+          names=$(go test -tags no_web -list '.*' ./core | grep -E '^(Test|Fuzz|Example)' | awk -v n="$n" 'NR % 2 == n % 2')
+          test -n "$names"
+          echo "$(echo "$names" | wc -l) tests in this shard"
+          go test -tags no_web -p 1 -count=1 -timeout 8m -run "^($(echo "$names" | paste -sd'|' -))\$" ./core
+      - name: Voice relay streaming race checks
+        # on build-linux, which finishes well before the test shards; it used to add ~40s to core-1
+        if: matrix.shard == 'build-linux'
+        run: go test -race -tags no_web ./core -run 'TestVoiceRelayStream|TestVoiceSentenceSplitter' -count=1
+
+  bridge-windows:
+    # Windows is a supported platform (install.ps1) but bridge-go only cross-compiles for it; these run the
+    # Windows-only tests and the gate's Windows checks on a real Windows runner (PR #1011 gap ③): process
+    # liveness, DSH web listeners, lead shims (cmd / PowerShell / Git Bash, UTF-8 mode), the update marker,
+    # the DSH proxy, and the gate's msvcrt file lock and concurrent board writes.
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: bridge
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - name: Generate the embedded DSH bundle
+        working-directory: .
+        run: PNPM="npx -y pnpm@10.34.7" node dsh/scripts/bundle.mjs
+      - name: Windows Go tests
+        # #2002: every test in a *_windows_test.go file runs here, collected from the files; a hand list
+        # alone let #1997's restart test and new Windows tests sit unrun (they only cross-compiled).
+        run: |
+          auto=$(grep -ho '^func Test[A-Za-z0-9_]*' core/*_windows_test.go cmd/cc-connect/*_windows_test.go | sed 's/^func //' | paste -sd'|' -)
+          go test -tags no_web -count=1 -timeout 10m -run "^(TestProcessAliveWindows|TestDSHWebParentPIDWindows|TestDSHWebCommandLineNativeWindows|TestDSHWebOwnedWhenTheRecordedPIDLaunchedTheListener|TestDSHWebListenersWindows|TestWindowsLeadArgvRunsScripts|TestLeadShimsRunByName|TestStartOldThenExit|TestPythonChildUsesUTF8|TestDSHProxy.*|TestWriteYAMLWindows.*|TestRenameDSHYAMLWindows.*|TestManagementDSHConfigureWindowsLocks|TestPluginsUninstallWindowsTimeoutStopsTreeBeforeUnlock|TestPluginsUninstallWindowsJobWaitGivesUp|$auto)$" ./core ./cmd/cc-connect
+      - name: Antigravity mid-turn inbox on Windows
+        # #2480: the inbox lock and the cmd.exe hook commands only mean something when run on Windows.
+        run: |
+          go test -tags no_web -count=1 -timeout 5m ./agent/antigravityhook/
+          go test -tags no_web -count=1 -timeout 5m -run '^(TestInboxHookWindowsCommandExec|TestInboxHookSpecForOS|TestEnsureInboxHookPreservesExistingHooks|TestPermissionHookCommandForOS)$' ./agent/antigravity/
+      - name: QQ package and candidate CLI (ACP media and receipts)
+        # #1749: run on Windows, including the real candidate binary, rather than only cross-compile.
+        env:
+          TMP: ${{ runner.temp }}
+          TEMP: ${{ runner.temp }}
+          QQ_RESILIENCE_BINARY: ${{ runner.temp }}/qq-resilience.exe
+        run: |
+          go build -tags no_web -o "$QQ_RESILIENCE_BINARY" ./cmd/cc-connect
+          go test -tags no_web -count=1 -timeout 5m -v ./platform/qq/
+      - name: gate Windows compat
+        if: ${{ !cancelled() }}
+        run: python -I contrib/gate/test_windows_compat.py
+
+  # The paths a Windows user takes, end to end (retro 2026-11-05: none of them ran anywhere, so a batch of
+  # Windows breakages reached an outside user first). Checked out with core.autocrlf=true like a user's git;
+  # bothouse is installed with install.ps1 (latest release), DSH with npm, then .github/release-check/windows_e2e.py:
+  # wizard DSH route only (no bridge project), the panel through /dsh renders and its scripts are JavaScript,
+  # @ a member answers (stub model, no key), re-running the wizard and restarting keep the roster. The
+  # "upgrade" leg sets the plugin up with the latest release first, then upgrades to this commit.
+  windows-e2e:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [fresh, upgrade]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out like a Windows user (core.autocrlf=true)
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Build this commit (panel included)
+        working-directory: bridge
+        run: |
+          set -euo pipefail
+          (cd web && npx -y pnpm@10.34.7 install --frozen-lockfile --ignore-scripts && npx -y pnpm@10.34.7 run build)
+          # the DSH plugin this binary installs is generated, not in git (same script as `make dshbundle`)
+          (cd .. && PNPM="npx -y pnpm@10.34.7" node dsh/scripts/bundle.mjs)
+          go build -trimpath -tags goolm -o "$RUNNER_TEMP/bothouse-new.exe" ./cmd/cc-connect
+      - name: Install bothouse with install.ps1 (latest release)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ./install.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$HOME\.local\bin\bothouse.exe" --version
+      # npm i -g pulls ~650 packages and took ~11 min on windows-latest. Cache what it installs (the package's own
+      # tree under the global prefix plus its dsh shims), keyed by the version npm would install, and reuse it on a hit.
+      - name: DSH version npm would install
+        id: dsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "version=$(npm view @deepseek-ai/dsh version)" >> "$GITHUB_OUTPUT"
+          echo "node=$(node -p 'process.versions.node')" >> "$GITHUB_OUTPUT"
+          echo "prefix=$(npm config get prefix)" >> "$GITHUB_OUTPUT"
+      - name: Cache the global DSH install
+        id: dsh-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ steps.dsh.outputs.prefix }}/node_modules/@deepseek-ai/dsh
+            ${{ steps.dsh.outputs.prefix }}/dsh
+            ${{ steps.dsh.outputs.prefix }}/dsh.cmd
+            ${{ steps.dsh.outputs.prefix }}/dsh.ps1
+          key: dsh-global-${{ runner.os }}-node${{ steps.dsh.outputs.node }}-${{ steps.dsh.outputs.version }}
+      - name: Install DSH (npm i -g @deepseek-ai/dsh, as the wizard tells users)
+        if: steps.dsh-cache.outputs.cache-hit != 'true'
+        run: npm i -g @deepseek-ai/dsh && dsh --version
+      - name: DSH is the version npm would install
+        shell: bash
+        env:
+          WANT: ${{ steps.dsh.outputs.version }}
+        run: |
+          set -euo pipefail
+          got=$(dsh --version)
+          echo "dsh --version: $got (want $WANT)"
+          case "$got" in *"$WANT"*) ;; *) echo "::error::dsh $got, expected $WANT"; exit 1 ;; esac
+      - name: Browser for the render check (the runner's Chrome)
+        run: python -m pip install --quiet playwright==1.55.0
+      - name: End-to-end smoke (${{ matrix.leg }})
+        shell: pwsh
+        env:
+          LEG: ${{ matrix.leg }}
+        run: |
+          $exe = "$HOME\.local\bin\bothouse.exe"
+          # the same swap install.ps1 makes: move the (possibly running) exe aside, put the new one in place
+          $up = "Move-Item -LiteralPath '$exe' -Destination ('$exe.old-' + [DateTime]::UtcNow.Ticks) -Force; Copy-Item -LiteralPath '$env:RUNNER_TEMP\bothouse-new.exe' -Destination '$exe'"
+          if ($env:LEG -eq 'fresh') {
+            Invoke-Expression $up
+            python .github/release-check/windows_e2e.py --exe $exe --out "$env:RUNNER_TEMP\e2e"
+          } else {
+            python .github/release-check/windows_e2e.py --exe $exe --old --upgrade $up --out "$env:RUNNER_TEMP\e2e"
+          }
+          exit $LASTEXITCODE
+      - name: Keep logs and screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-e2e-${{ matrix.leg }}
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
+  # dsh/collab's node tests on Windows (bridge-checks runs them on Linux only), same autocrlf checkout.
+  dsh-collab-windows:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check out like a Windows user (core.autocrlf=true)
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - run: npx -y pnpm@10 install --frozen-lockfile
+        working-directory: dsh/collab
+      - run: node --test ../dsh/collab/*.test.mjs
+        working-directory: bridge
+
+  # The DSH plugin installed alone, as an outside user does (no bridge: no BOTHOUSE_DATA_DIR, no gate):
+  # npm pack the plugin, dsh plugin add it into a scratch HOME, @ a member (stub model) that runs as a bothouse
+  # role the plugin set up itself (#1662). Retro #1644: every other check started dsh web through the bridge.
+  dsh-plugin-solo:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      # what plugin-pkg/README.md tells users: DSH from npm, pnpm on PATH for `dsh plugin add`
+      - name: Install DSH and pnpm (npm i -g, as the README tells users)
+        run: npm i -g @deepseek-ai/dsh pnpm && dsh --version
+      # #1798: the plugin updates itself to npm's latest when it is behind; the checkout says 0.1.0, so without
+      # this the check would swap in the published release mid-run and test that instead of this commit.
+      - name: Pack the plugin (npm run pack, the tarball npm publishes)
+        working-directory: dsh/plugin-pkg
+        run: npm version 999.0.0 --no-git-tag-version && npm run pack
+      # #1662: the plugin's members run as bothouse roles; the check runs this commit's bothouse
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+      - name: Build bothouse
+        working-directory: bridge
+        run: go build -tags no_web -o "$RUNNER_TEMP/bothouse" ./cmd/cc-connect
+      - name: Plugin alone in a scratch HOME, @ a member
+        run: python3 -I .github/release-check/dsh_plugin_solo.py --tgz dsh/plugin-pkg/bothouse-dsh-*.tgz --bothouse "$RUNNER_TEMP/bothouse" --out "$RUNNER_TEMP/solo"
+      - name: Keep logs and model requests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: dsh-plugin-solo
+          path: |
+            ${{ runner.temp }}/solo/*.log
+            ${{ runner.temp }}/solo/model-requests.json
+          if-no-files-found: ignore
+
+  # The JiuwenSwarm plugin installed alone, as an outside user does: pip install workswarm, the one install
+  # command of jiuwenswarm/plugin-pkg/README.md in a scratch HOME, one chat (stub model). Two legs: the patch
+  # goes in (persona and memory wiki section in the system prompt), and a target file the patch was not made
+  # for (nothing patched, both in front of the user's message). First it checks that files.txt, the download
+  # list of the curl install, has every file of bridge/contrib/wiki/template.
+  jiuwenswarm-plugin-solo:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      # what plugin-pkg/README.md tells users (pip install workswarm), at the version the patch is made for
+      - name: Install JiuwenSwarm (pip install workswarm, as the README tells users)
+        run: |
+          python -m venv "$RUNNER_TEMP/jw-venv"
+          "$RUNNER_TEMP/jw-venv/bin/pip" install workswarm==0.2.8
+      - name: Plugin alone in a scratch HOME, patched and not patched
+        run: python3 -I .github/release-check/jiuwenswarm_plugin_solo.py --venv "$RUNNER_TEMP/jw-venv" --out "$RUNNER_TEMP/jw-solo"
+      - name: Keep logs and model requests
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: jiuwenswarm-plugin-solo
+          path: |
+            ${{ runner.temp }}/jw-solo/*/*.log
+            ${{ runner.temp }}/jw-solo/*/chat.err
+            ${{ runner.temp }}/jw-solo/*/model-requests.json
+          if-no-files-found: ignore
+
+  # The bundled desktop pet's own unit tests (plugins/desktop-pet, ~2.5k cases). Before this only release.yml
+  # touched the plugin, to pack it, so a PR could break its tests with every check green (#2387 left /quit at 500).
+  desktop-pet:
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: plugins/desktop-pet
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - run: npx -y pnpm@10 install --frozen-lockfile
+      - run: npm run typecheck
+      - run: npm run lint
+      - run: npm test
+
+  bridge:
+    needs: [changes, bridge-checks, bridge-go, bridge-windows, windows-e2e, dsh-collab-windows, dsh-plugin-solo, jiuwenswarm-plugin-solo, desktop-pet]
+    if: ${{ always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHECKS: ${{ needs.bridge-checks.result }}
+          GO: ${{ needs.bridge-go.result }}
+          WIN: ${{ needs.bridge-windows.result }}
+          WIN_E2E: ${{ needs.windows-e2e.result }}
+          WIN_COLLAB: ${{ needs.dsh-collab-windows.result }}
+          SOLO: ${{ needs.dsh-plugin-solo.result }}
+          JW_SOLO: ${{ needs.jiuwenswarm-plugin-solo.result }}
+          PET: ${{ needs.desktop-pet.result }}
+        run: |
+          echo "bridge-checks=$CHECKS bridge-go=$GO bridge-windows=$WIN windows-e2e=$WIN_E2E dsh-collab-windows=$WIN_COLLAB dsh-plugin-solo=$SOLO jiuwenswarm-plugin-solo=$JW_SOLO desktop-pet=$PET"
+          okish() { [ "$1" = success ] || [ "$1" = skipped ]; }
+          [ "$CHECKS" = success ] && okish "$GO" && okish "$WIN" && okish "$WIN_E2E" && okish "$WIN_COLLAB" && okish "$SOLO" && okish "$JW_SOLO" && okish "$PET"
+
+  bridge-fork:
+    needs: [changes, bridge-checks, bridge-go, desktop-pet]
+    if: ${{ always() && (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository) && (needs.changes.result != 'success' || needs.changes.outputs.go == 'true' || needs.changes.outputs.dsh == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - env:
+          CHECKS: ${{ needs.bridge-checks.result }}
+          GO: ${{ needs.bridge-go.result }}
+          PET: ${{ needs.desktop-pet.result }}
+        run: |
+          echo "bridge-checks=$CHECKS bridge-go=$GO desktop-pet=$PET"
+          [ "$CHECKS" = success ] && { [ "$GO" = success ] || [ "$GO" = skipped ]; } && { [ "$PET" = success ] || [ "$PET" = skipped ]; }

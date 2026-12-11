@@ -1,0 +1,10 @@
+{"type": "system", "subtype": "task_started", "task_id": "a3d5a86186c41d4f2", "task_type": "local_agent", "description": "synthetic worker", "is_backgrounded": true}
+{"type": "system", "subtype": "task_started", "task_id": "child-a", "task_type": "local_bash", "owned_by_subagent": true, "parent_task_id": "a3d5a86186c41d4f2", "is_backgrounded": true}
+{"type": "system", "subtype": "task_notification", "task_id": "a3d5a86186c41d4f2", "status": "completed", "summary": "第一条已在后台运行，等待完成通知。"}
+{"type": "system", "subtype": "task_notification", "task_id": "child-a", "status": "completed"}
+{"type": "system", "subtype": "task_started", "task_id": "a3d5a86186c41d4f2", "task_type": "local_agent", "description": "synthetic worker", "is_backgrounded": true}
+{"type": "system", "subtype": "task_started", "task_id": "child-b", "task_type": "local_bash", "owned_by_subagent": true, "parent_task_id": "a3d5a86186c41d4f2", "is_backgrounded": true}
+{"type": "system", "subtype": "task_notification", "task_id": "a3d5a86186c41d4f2", "status": "completed", "summary": "第一条的输出是 a。"}
+{"type": "system", "subtype": "task_notification", "task_id": "child-b", "status": "completed"}
+{"type": "system", "subtype": "task_started", "task_id": "a3d5a86186c41d4f2", "task_type": "local_agent", "description": "synthetic worker", "is_backgrounded": true}
+{"type": "system", "subtype": "task_notification", "task_id": "a3d5a86186c41d4f2", "status": "completed", "summary": "两条后台命令都跑完了,退出码都是 0。"}

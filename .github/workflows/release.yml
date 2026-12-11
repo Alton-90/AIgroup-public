@@ -1,0 +1,627 @@
+name: Release bothouse
+
+# Native bothouse downloads. DMGs are built on macOS.
+# The Mac Studio runner (label bothouse-mac) builds the dmg (lipo, hdiutil, package-dmg.sh need macOS).
+# Everything else runs on GitHub-hosted ubuntu-latest (free for this public repo, so releases do not queue
+# behind PR checks): it cross-compiles Linux x64/arm64 and the Windows exe (CGO_ENABLED=0, so no C toolchain) and publishes.
+# Windows runs on GitHub-hosted windows-latest (free for this public repo): smoke-windows checks the cross-compiled exe on
+# real Windows before anything is published; verify-windows installs the published release with install.ps1 as an
+# upgrade from the previous one and runs the DSH end-to-end smoke (.github/release-check/windows_e2e.py).
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的 tag（重新编并上传这个 tag 的包）
+        required: true
+
+# Build runs with read-only rights; only the publish job (no checkout, no third-party code) can write.
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  preempt:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    outputs:
+      runs: ${{ steps.cancel.outputs.runs }}
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        id: cancel
+        with:
+          script: |
+            const cancelled = [];
+            try {
+              // Limit preemption to PR checks; branch pushes and releases are untouched.
+              for (const workflow_id of ['ci.yml', 'ui-preview.yml']) {
+                for (const status of ['queued', 'in_progress']) {
+                  const runs = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                    ...context.repo, workflow_id, event: 'pull_request', status, per_page: 100
+                  });
+                  for (const run of runs) {
+                    if (run.event !== 'pull_request' || cancelled.some(r => r.id === run.id)) continue;
+                    try {
+                      await github.rest.actions.cancelWorkflowRun({ ...context.repo, run_id: run.id });
+                      cancelled.push({ id: run.id, workflow_id, sha: run.head_sha,
+                        branch: run.head_branch, created_at: run.created_at,
+                        repository: run.head_repository?.id });
+                    } catch (error) {
+                      // A run can complete between listing it and requesting cancellation.
+                      const current = (await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: run.id })).data;
+                      if (current.status !== 'completed') throw error;
+                    }
+                  }
+                }
+              }
+            } catch (error) {
+              // Publishing must not be blocked if the Actions control plane is unavailable.
+              core.warning(`Could not preempt every PR run: ${error.message}`);
+            } finally {
+              // Persist partial success even if a later API call fails.
+              core.setOutput('runs', JSON.stringify(cancelled));
+              core.info(`Preempted ${cancelled.length} PR runs`);
+            }
+
+  build:
+    needs: preempt
+    strategy:
+      matrix:
+        include:
+          - name: linux
+            labels: ubuntu-latest
+          - name: macos
+            labels: [self-hosted, bothouse-mac]
+    runs-on: ${{ matrix.labels }}
+    defaults:
+      run:
+        shell: bash
+    timeout-minutes: 30
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      # Fixed release signing identity (#299): macOS keeps privacy (TCC) permissions across updates
+      # only while the identifier and certificate stay the same. The hash is the public SHA-1 of the
+      # self-signed "Bothouse Release Signing" certificate; its key lives only in a keychain on the
+      # self-hosted Mac (~/.config/bothouse-signing/). Both are compiled in, so the in-app update
+      # can tell a release binary from a self-built one (bridge/core/update_sign.go).
+      SIGN_ID: ai.bothouse.desktop
+      SIGN_HASH: 90C081464BA60F81CE7FF6E18767F40D5E650CD1
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+          # the self-hosted Mac keeps GOMODCACHE/GOCACHE on disk; the hosted Linux runner uses the Actions cache
+          cache: ${{ matrix.name == 'linux' }}
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Build web wizard
+        working-directory: bridge/web
+        # Locked dependencies only, and no install scripts (esbuild's postinstall is only a check;
+        # its platform binary comes from the @esbuild/* optional package). pnpm 10: the
+        # pnpm-workspace.yaml here has no packages field, which pnpm 9 rejects.
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.7 --activate
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm run build
+      - name: Bundle the self-hosted platform (hub) source
+        # the setup wizard's 「在本机启动」 starts it from the binary (bridge/internal/rhhub)
+        working-directory: bridge
+        run: make hubsrc
+      - name: Generate the embedded DSH plugin
+        # core/dsh_bundle/{collab,packages} are not in git; without this step the binary would carry
+        # no DSH plugin (core/setup_dsh_embed.go embeddedDSHReady). pnpm is the one activated above.
+        working-directory: bridge
+        run: |
+          make dshbundle
+          test -f core/dsh_bundle/collab/plugin.mjs
+          test -f core/dsh_bundle/packages/client-ui-discord/lib/client.js
+      - name: Build binaries
+        working-directory: bridge
+        run: |
+          set -euo pipefail
+          # #1496: `go build` records vcs.modified from `git status`. stampOrder
+          # (core/setup_dsh_embed.go) only consults that flag when the installed stamp equals the
+          # running one — i.e. a rebuild of a tag that is already out — and then it keeps the
+          # installed DSH plugin with a WARN, because it cannot prove the plugin on disk is this
+          # code. Releases must not be that build. Two things keep the tree clean: the artifacts
+          # directory ../dist is ignored (root .gitignore), and this check stops the release if the
+          # generation steps have dirtied anything else, rather than shipping a binary whose
+          # same-version refresh silently does nothing.
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --porcelain >&2
+            echo "::error::work tree is dirty before go build; the release binary would record vcs.modified=true, so re-cutting this tag would never refresh the DSH plugin (#1496)"
+            exit 1
+          fi
+          mkdir -p ../dist
+          commit=$(git rev-parse --short HEAD)
+          built=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+          targets="linux/amd64 linux/arm64 windows/amd64"
+          if [ "$RUNNER_OS" = macOS ]; then targets="darwin/arm64 darwin/amd64"; fi
+          for target in $targets; do
+            os=${target%/*}; arch=${target#*/}
+            native="bothouse-${os}-${arch}"
+            exe=bothouse; [ "$os" = windows ] && exe=bothouse.exe
+            mkdir -p "build/${native}"
+            binary="build/${native}/${exe}"
+            cgo=0
+            cc="${CC:-cc}"
+            ldflags="-s -w -X main.version=${TAG} -X main.commit=${commit} -X main.buildTime=${built}"
+            ldflags="$ldflags -X github.com/chenhg5/cc-connect/core.ReleaseSignerID=${SIGN_ID}"
+            if [ "$os" = darwin ]; then
+              ldflags="$ldflags -X github.com/chenhg5/cc-connect/core.ReleaseSignerHash=${SIGN_HASH}"
+              cgo=1
+              cpu=$arch; [ "$arch" != amd64 ] || cpu=x86_64
+              cc="clang -arch $cpu"
+              # #1519: without a deployment target clang stamps the runner's own macOS (27 on the
+              # Mac Studio) as LC_BUILD_VERSION minos, and every older Mac refuses to load the
+              # binary. 13.0 is Go 1.27's own floor (its go.o is built for 13.0) and must match
+              # LSMinimumSystemVersion in package-dmg.sh.
+              export MACOSX_DEPLOYMENT_TARGET=13.0
+            fi
+            # No -H=windowsgui on windows (#1495): that made the PE subsystem GUI (2), so the
+            # process got no console and a subcommand typed in PowerShell printed nothing —
+            # `bothouse --version | Out-String` only worked because that path had a pipe to hang
+            # stdout on. The default console subsystem (3) hands the binary the caller's console.
+            # The tray entry point hides the console window Windows allocates on double-click
+            # (cmd/cc-connect/tray_windows.go, hideOwnConsoleWindow).
+            CGO_ENABLED=$cgo CC="$cc" GOOS=$os GOARCH=$arch go build -trimpath -tags goolm \
+              -ldflags "$ldflags" \
+              -o "$binary" ./cmd/cc-connect
+            # Read back what the build recorded: vcs.modified=true means a same-version refresh
+            # of this binary keeps the installed DSH plugin (#1496, see the check above).
+            if go version -m "$binary" | grep -q 'vcs.modified=true'; then
+              echo "::error::$binary was built from a dirty tree; re-cutting this tag would never refresh the DSH plugin (#1496)"
+              exit 1
+            fi
+            case "$os" in
+              windows)
+                cp "$binary" ../dist/bothouse-windows.exe
+                ;;
+              linux)
+                label=$arch; [ "$arch" != amd64 ] || label=x64
+                cp "$binary" "../dist/bothouse-linux-${label}"
+                ;;
+            esac
+          done
+          if [ "$RUNNER_OS" = macOS ]; then
+            lipo -create build/bothouse-darwin-arm64/bothouse build/bothouse-darwin-amd64/bothouse \
+              -output build/bothouse-universal
+            # #1519: fail the release if either slice claims a newer macOS than the app declares.
+            want=$(sed -n 's/.*<key>LSMinimumSystemVersion<\/key><string>\([0-9.]*\)<\/string>.*/\1/p' ../.github/release-check/package-dmg.sh)
+            for cpu in arm64 x86_64; do
+              minos=$(otool -arch "$cpu" -l build/bothouse-universal | awk '/LC_BUILD_VERSION/{f=1} f&&/minos/{print $2; exit}')
+              if [ -z "$want" ] || [ "$minos" != "$want" ]; then
+                echo "::error::bothouse $cpu slice has minos '${minos}', expected LSMinimumSystemVersion '${want}'; older Macs cannot load it (#1519)"
+                exit 1
+              fi
+            done
+            # Sign the single binary before it is staged: the in-app update swaps only this file and
+            # the guard verifies this signature on the running binary (bridge/core/update_sign.go).
+            # package-dmg.sh then seals the .app, which re-signs this file with an Info.plist binding.
+            signdir="$HOME/.config/bothouse-signing"
+            keychain="$signdir/bothouse-signing.keychain-db"
+            # password from stdin, never in argv; the keychain's key partition list already allows codesign
+            # (security set-key-partition-list -S apple-tool:,apple:,codesign:), so signing does not prompt
+            security unlock-keychain "$keychain" < "$signdir/keychain.pass" >/dev/null
+            trap 'security lock-keychain "$keychain"' EXIT
+            codesign --force --keychain "$keychain" --sign "$SIGN_HASH" --identifier "$SIGN_ID" build/bothouse-universal
+            security lock-keychain "$keychain"
+            codesign --verify "-R=identifier \"$SIGN_ID\" and certificate leaf = H\"$SIGN_HASH\"" build/bothouse-universal
+            ../.github/release-check/package-dmg.sh build/bothouse-universal ../dist/bothouse-mac.dmg "$TAG" build/dmg-stage
+          fi
+          cd ../dist
+          shasum -a 256 bothouse-* > SHA256SUMS
+      - name: Smoke test (linux x64 native; linux arm64 and windows exe headers)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          dist/bothouse-linux-x64 --version
+          dist/bothouse-linux-x64 setup --help | grep -q 'setup apply'
+          file dist/bothouse-linux-arm64 | tee /dev/stderr | grep -q 'ELF 64-bit.*ARM aarch64'
+          file dist/bothouse-windows.exe | tee /dev/stderr | grep -q 'PE32+ executable.*x86-64'
+      - name: Require macOS automation usage description
+        if: runner.os == 'macOS'
+        run: plutil -extract NSAppleEventsUsageDescription raw bridge/build/dmg-stage/Bothouse.app/Contents/Info.plist
+      - name: Smoke test (macOS app bundle)
+        if: runner.os == 'macOS'
+        continue-on-error: true
+        run: |
+          # Checks the staged .app that package-dmg.sh put into the image, not a mounted copy: on the
+          # Mac Studio runner mounting is unreliable (writable attach hung, and detach of a read-only
+          # mount hung too), so the dmg itself is only checked by checksum.
+          hdiutil verify dist/bothouse-mac.dmg
+          mount=bridge/build/dmg-stage
+          plutil -lint "$mount/Bothouse.app/Contents/Info.plist"
+          plutil -extract NSAppleEventsUsageDescription raw "$mount/Bothouse.app/Contents/Info.plist"
+          lipo -info "$mount/Bothouse.app/Contents/MacOS/bothouse"
+          lipo "$mount/Bothouse.app/Contents/MacOS/bothouse" -verify_arch arm64
+          lipo "$mount/Bothouse.app/Contents/MacOS/bothouse" -verify_arch x86_64
+          "$mount/Bothouse.app/Contents/MacOS/bothouse" --version
+          # The .app is now the sealed artifact: package-dmg.sh signs the bundle, which binds
+          # Contents/MacOS/bothouse to Contents/Info.plist, so a copy of that file outside the app
+          # no longer verifies on its own (measured: "invalid Info.plist (plist or signature have
+          # been modified)"). Check what ships instead: the bundle must pass strict verification,
+          # and the binary in its place must still satisfy the requirement the in-app guard runs
+          # (core/update_sign.go).
+          req="identifier \"$SIGN_ID\" and certificate leaf = H\"$SIGN_HASH\""
+          codesign --verify --strict "$mount/Bothouse.app"
+          codesign --verify --ignore-resources "-R=$req" "$mount/Bothouse.app/Contents/MacOS/bothouse"
+      - name: zstd for the cache archive (macOS)
+        # actions/cache falls back to gzip when zstd is missing, and a gzip entry has a different cache version, so the
+        # Linux publish job cannot restore it (run 39932903479). The Mac Studio has no zstd/Homebrew: build it once into
+        # the runner tool cache.
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          # the cache action runs `tar --use-compress-program zstdmt`, so both names are needed (run 39934008581)
+          if command -v zstd >/dev/null && command -v zstdmt >/dev/null; then exit 0; fi
+          v=1.5.7
+          d="$RUNNER_TOOL_CACHE/zstd/$v"
+          if [ ! -x "$d/zstd" ]; then
+            src=$(mktemp -d)
+            curl -fsSL "https://github.com/facebook/zstd/releases/download/v$v/zstd-$v.tar.gz" | tar xz -C "$src" --strip-components=1
+            make -C "$src/programs" -j8 zstd >/dev/null
+            mkdir -p "$d" && cp "$src/programs/zstd" "$d/zstd"
+          fi
+          ln -sf zstd "$d/zstdmt"
+          echo "$d" >> "$GITHUB_PATH"
+      - name: Cache release dist
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          enableCrossOsArchive: true
+          path: dist
+          key: release-dist-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # cache/save only warns when it fails; fail here instead of later in publish
+      - name: Check the cache entry exists
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          enableCrossOsArchive: true
+          path: dist
+          key: release-dist-${{ matrix.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          lookup-only: true
+          fail-on-cache-miss: true
+
+  # Same check as the linux x64 smoke test, on a real Windows machine, before anything is published.
+  smoke-windows:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - name: Restore binaries from cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          enableCrossOsArchive: true
+          path: dist
+          key: release-dist-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: release-dist-linux-${{ github.run_id }}-
+          fail-on-cache-miss: true
+      - name: Smoke test (windows/amd64)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = "bothouse-windows.exe"
+          $want = ((Get-Content dist/SHA256SUMS | Where-Object { $_ -match " $([regex]::Escape($asset))$" }) -split ' ')[0]
+          $got = (Get-FileHash -Algorithm SHA256 "dist/$asset").Hash.ToLower()
+          if ($want -ne $got) { throw "checksum mismatch: $want vs $got" }
+          # #1495: with a GUI-subsystem exe (2) the process got no console, so typing
+          # `bothouse --version` in PowerShell printed nothing; only a capture like `| Out-String`
+          # worked, because the pipe gave stdout somewhere to go. Assert what ships is the console
+          # subsystem (3), which hands the binary the console it was started from.
+          $bytes = [System.IO.File]::ReadAllBytes((Resolve-Path "dist/$asset"))
+          $pe = [BitConverter]::ToInt32($bytes, 0x3c)
+          if ([BitConverter]::ToUInt16($bytes, $pe) -ne 0x4550) { throw "not a PE file" }
+          $subsystem = [BitConverter]::ToUInt16($bytes, $pe + 24 + 68)
+          if ($subsystem -ne 3) { throw "PE subsystem $subsystem, want 3 (console)" }
+          $ver = ./dist/bothouse-windows.exe --version
+          if (($ver -join "`n") -notmatch 'bothouse v') { throw "--version output: $ver" }
+          if ($LASTEXITCODE -ne 0) { throw "--version exit code $LASTEXITCODE" }
+          $help = ./dist/bothouse-windows.exe setup --help
+          if (($help -join "`n") -notmatch 'setup apply') { throw "setup --help has no 'setup apply'" }
+          if ($LASTEXITCODE -ne 0) { throw "setup --help exit code $LASTEXITCODE" }
+
+  publish:
+    needs: [build, smoke-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Restore linux/windows binaries from cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          enableCrossOsArchive: true
+          path: dist
+          key: release-dist-linux-${{ github.run_id }}-${{ github.run_attempt }}
+          # `gh run rerun --failed` keeps the passing build's entry from an earlier attempt (run 39957444103
+          # attempt 2), so fall back to the newest entry of this run; the trailing '-' stops run ids that
+          # merely start with this one from matching
+          restore-keys: release-dist-linux-${{ github.run_id }}-
+          fail-on-cache-miss: true
+      - name: Restore macos binaries from cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          enableCrossOsArchive: true
+          path: dist
+          key: release-dist-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: release-dist-macos-${{ github.run_id }}-
+          fail-on-cache-miss: true
+      - name: gh CLI (preinstalled on hosted runners; otherwise kept in the runner tool cache)
+        run: |
+          set -euo pipefail
+          if command -v gh >/dev/null; then exit 0; fi
+          v=2.103.0
+          d="$RUNNER_TOOL_CACHE/gh/$v"
+          if [ ! -x "$d/bin/gh" ]; then
+            mkdir -p "$d"
+            curl -fsSL "https://github.com/cli/cli/releases/download/v$v/gh_${v}_linux_arm64.tar.gz" | tar xz -C "$d" --strip-components=1
+          fi
+          echo "$d/bin" >> "$GITHUB_PATH"
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum bothouse-* > SHA256SUMS)
+          pre=()
+          case "$TAG" in *-*) pre=(--prerelease) ;; esac
+          # Notes come from docs/release-notes/<tag>.md at the tag (read through the API: this job has no checkout).
+          if ! gh api -H "Accept: application/vnd.github.raw" \
+              "repos/$GITHUB_REPOSITORY/contents/docs/release-notes/$TAG.md?ref=$TAG" \
+              > "$RUNNER_TEMP/release-notes.md"; then
+            echo "::error::docs/release-notes/$TAG.md not found at $TAG; add it before tagging"
+            exit 1
+          fi
+          if grep -q 'TODO' "$RUNNER_TEMP/release-notes.md"; then
+            echo "::error::docs/release-notes/$TAG.md still has a TODO"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file "$RUNNER_TEMP/release-notes.md"
+          else
+            gh release create "$TAG" dist/* "${pre[@]}" --title "bothouse $TAG" \
+              --notes-file "$RUNNER_TEMP/release-notes.md"
+          fi
+
+  # The bundled desktop pet (plugins/desktop-pet, fork of dsh-pet): `bothouse pet start` installs this release's
+  # bothouse-pet.tgz with npm (bridge/cmd/cc-connect/pet.go petPackageURL). assets/webm is not in git; the
+  # fetch script downloads it from the pinned upstream commit and checks sha256 (plugins/desktop-pet/BOTHOUSE.md).
+  desktop-pet:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+      - name: Build and attach bothouse-pet.tgz
+        working-directory: plugins/desktop-pet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          npx -y pnpm@10 install --frozen-lockfile
+          npx tsdown
+          node scripts/build-desktop-core.mjs # runtime/electron-helper/shared-core.js is gitignored; without it the pet window is empty
+          npm pack --ignore-scripts
+          mv bothouse-pet-*.tgz bothouse-pet.tgz
+          gh release upload "$TAG" bothouse-pet.tgz --clobber
+
+  # DSH installs plugins from git: `dsh plugin --profile web add 'github:zuiho-kai/bothouse#dsh-plugin&path:dsh/plugin-pkg'`.
+  # The built outputs (plugin-pkg/collab, plugin-pkg/client) are gitignored on main, so each release force-pushes
+  # a one-commit `dsh-plugin` branch holding only the packed files. Runs in parallel with the binary builds.
+  dsh-plugin:
+    needs: preempt
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write # npm trusted publishing (OIDC); no NPM_TOKEN secret
+    defaults:
+      run:
+        shell: bash
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          registry-url: 'https://registry.npmjs.org'
+      # Trusted publishing needs npm >= 11.5.1; Node 22 ships npm 10.
+      - name: Upgrade npm
+        run: npm install -g npm@11.19.0
+      - name: Build plugin package
+        working-directory: dsh/plugin-pkg
+        run: npm run build
+      # The npm package bothouse-dsh ships with every release, versioned as the tag (v0.1.40 -> 0.1.40).
+      # A re-run for a tag that is already on npm skips the publish.
+      # Auth is npm trusted publishing: npmjs.com trusts this repo's release.yml, so no token is stored.
+      - name: Publish bothouse-dsh to npm
+        working-directory: dsh/plugin-pkg
+        # An npm auth failure must not stop the dsh-plugin branch update below (DSH installs from it).
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          ver="${TAG#v}"
+          npm version "$ver" --no-git-tag-version --allow-same-version
+          if npm view "bothouse-dsh@$ver" version >/dev/null 2>&1; then
+            echo "bothouse-dsh@$ver is already on npm; skipping"
+          else
+            tagflag=()
+            case "$ver" in *-*) tagflag=(--tag next) ;; esac
+            npm publish --access public --loglevel verbose "${tagflag[@]}"
+          fi
+      - name: Force-update dsh-plugin branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/dsh-plugin"
+          rm -rf "$out"; mkdir -p "$out/dsh/plugin-pkg"
+          (cd dsh/plugin-pkg && npm pack --dry-run --json | node -e \
+            'for (const f of JSON.parse(require("fs").readFileSync(0))[0].files) console.log(f.path)' > "$RUNNER_TEMP/files.txt")
+          rsync -a --files-from="$RUNNER_TEMP/files.txt" dsh/plugin-pkg/ "$out/dsh/plugin-pkg/"
+          cd "$out"
+          git init -q -b dsh-plugin
+          git add -A
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -qm "dsh-plugin: bothouse-dsh built from $TAG ($(git -C "$GITHUB_WORKSPACE" rev-parse --short HEAD))"
+          git push -f "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" dsh-plugin
+
+  # A Windows user upgrading to this release: install.ps1 puts the previous release in place, the wizard sets up
+  # DSH only (no bridge project); install.ps1 then upgrades to this tag and windows_e2e.py checks the panel through
+  # /dsh, @ a member (stub model), re-running the wizard and the roster. Checked out with core.autocrlf=true.
+  verify-windows:
+    needs: publish
+    runs-on: windows-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+      BOTHOUSE_REPO: ${{ github.repository }}
+    steps:
+      - name: Check out like a Windows user (core.autocrlf=true)
+        run: git config --global core.autocrlf true
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: Install the previous release with install.ps1
+        shell: pwsh
+        run: |
+          $prev = (gh api "repos/$env:GITHUB_REPOSITORY/releases?per_page=20" --jq '[.[] | select(.draft | not) | .tag_name] | map(select(. != env.TAG)) | .[0]').Trim()
+          Write-Host "previous release: $prev"
+          $env:BOTHOUSE_VERSION = $prev
+          ./install.ps1
+          & "$HOME\.local\bin\bothouse.exe" --version
+      # npm i -g pulls ~650 packages and took ~11 min on windows-latest. Cache what it installs (the package's own
+      # tree under the global prefix plus its dsh shims), keyed by the version npm would install, and reuse it on a hit.
+      - name: DSH version npm would install
+        id: dsh
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "version=$(npm view @deepseek-ai/dsh version)" >> "$GITHUB_OUTPUT"
+          echo "node=$(node -p 'process.versions.node')" >> "$GITHUB_OUTPUT"
+          echo "prefix=$(npm config get prefix)" >> "$GITHUB_OUTPUT"
+      - name: Cache the global DSH install
+        id: dsh-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ${{ steps.dsh.outputs.prefix }}/node_modules/@deepseek-ai/dsh
+            ${{ steps.dsh.outputs.prefix }}/dsh
+            ${{ steps.dsh.outputs.prefix }}/dsh.cmd
+            ${{ steps.dsh.outputs.prefix }}/dsh.ps1
+          key: dsh-global-${{ runner.os }}-node${{ steps.dsh.outputs.node }}-${{ steps.dsh.outputs.version }}
+      - name: Install DSH (npm i -g @deepseek-ai/dsh, as the wizard tells users)
+        if: steps.dsh-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: npm i -g @deepseek-ai/dsh && dsh --version
+      - name: DSH is the version npm would install
+        shell: bash
+        env:
+          WANT: ${{ steps.dsh.outputs.version }}
+        run: |
+          set -euo pipefail
+          got=$(dsh --version)
+          echo "dsh --version: $got (want $WANT)"
+          case "$got" in *"$WANT"*) ;; *) echo "::error::dsh $got, expected $WANT"; exit 1 ;; esac
+      - name: Browser for the render check (the runner's Chrome)
+        run: python -m pip install --quiet playwright==1.55.0
+      - name: Upgrade with install.ps1 and run the end-to-end smoke
+        shell: pwsh
+        run: |
+          $exe = "$HOME\.local\bin\bothouse.exe"
+          $up = "`$env:BOTHOUSE_VERSION = '$env:TAG'; & '$PWD\install.ps1'; & '$exe' --version | Select-String -SimpleMatch '$env:TAG' -Quiet | ForEach-Object { if (-not `$_) { throw 'not upgraded to $env:TAG' } }"
+          python .github/release-check/windows_e2e.py --exe $exe --old --upgrade $up --out "$env:RUNNER_TEMP\e2e"
+          exit $LASTEXITCODE
+      - name: Keep logs and screenshots
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: verify-windows
+          path: ${{ runner.temp }}/e2e
+          if-no-files-found: ignore
+
+  resume-pr-checks:
+    needs: [preempt, build, smoke-windows, publish, dsh-plugin, verify-windows]
+    if: always() && needs.preempt.outputs.runs != '' && needs.preempt.outputs.runs != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        env:
+          PREEMPTED_RUNS: ${{ needs.preempt.outputs.runs }}
+        with:
+          script: |
+            const failed = [];
+            for (const run of JSON.parse(process.env.PREEMPTED_RUNS)) {
+              try {
+                let current;
+                for (let attempt = 0; attempt < 20; attempt++) {
+                  current = (await github.rest.actions.getWorkflowRun({ ...context.repo, run_id: run.id })).data;
+                  if (current.status === 'completed') break;
+                  await new Promise(resolve => setTimeout(resolve, 1000));
+                }
+                if (current.status !== 'completed') throw new Error('cancellation has not completed');
+                if (current.conclusion !== 'cancelled') continue;
+                const recent = await github.paginate(github.rest.actions.listWorkflowRuns, {
+                  ...context.repo, workflow_id: run.workflow_id, event: 'pull_request',
+                  branch: run.branch, per_page: 100
+                });
+                // A subsequent push already supersedes the cancelled check.
+                if (recent.some(r => r.id !== run.id && r.created_at > run.created_at &&
+                    r.head_repository?.id === run.repository)) {
+                  core.info(`Run ${run.id} was superseded; keeping the newer check`);
+                  continue;
+                }
+                await github.rest.actions.reRunWorkflow({ ...context.repo, run_id: run.id });
+                core.info(`Restarted PR run ${run.id}`);
+              } catch (error) {
+                core.error(`Could not restart run ${run.id}: ${error.message}`);
+                failed.push(run.id);
+              }
+            }
+            if (failed.length) core.setFailed(`PR checks requiring retry: ${failed.join(', ')}`);

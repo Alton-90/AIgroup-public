@@ -1,0 +1,32 @@
+# 角色小家配置的空白模板：复制成 roles.toml 再改（cp roles.example.toml roles.toml）。所有 ID、地址都是占位，换成你自己的。
+# roles.toml 是你自己的本地文件，不进 git（.gitignore），拉新代码不会覆盖它；模板有新项时对照这份补。
+# 密钥（bot token、webhook 地址、模型 key）不写在这里，写进 .env（模板 .env.example）。
+# 改完重启主机生效。
+
+[meeting]
+# 每个话题最多几轮角色发言，到了就停（防止无限讨论耗额度）。来源：沿用仓库 roles.toml 的值。
+max_turns_per_topic = 6
+# 没有音色的角色按字数估“在说”时长：秒 = 字数 / chars_per_sec。来源：沿用仓库 roles.toml（中文朗读约每秒 5 字）。
+chars_per_sec = 5.0
+
+[brain]
+# 每个角色的大脑是一份 Claude Code 会话（claude -p）。
+model = "haiku"
+# 单次生成超时（秒）。来源：沿用仓库 roles.toml 的值。
+timeout_sec = 120
+
+[voice]
+# "say" = macOS say；"qwen" = 本机 Qwen3-TTS（要配 qwen_python、qwen_model）。
+backend = "say"
+
+[[roles]]
+id = "a"
+name = "角色甲"
+persona = "你是角色甲。"
+voice = "Tingting"
+
+[[roles]]
+id = "b"
+name = "角色乙"
+persona = "你是角色乙。"
+voice = "Meijia"

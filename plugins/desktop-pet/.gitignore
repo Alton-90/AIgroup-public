@@ -1,0 +1,5 @@
+node_modules
+lib/
+assets/webm/
+*.tgz
+runtime/electron-helper/menu-locales.cjs
